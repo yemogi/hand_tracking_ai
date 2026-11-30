@@ -5,7 +5,7 @@ def main() -> None:
     pygame.init()
     try:
         screen = pygame.display.set_mode((800, 600))
-        pygame.display.set_caption("Hand Tracking Alkagi")
+        pygame.display.set_caption("Hand Tracking Alkkagi")
         clock = pygame.time.Clock()
 
         running = True
