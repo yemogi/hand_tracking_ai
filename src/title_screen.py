@@ -1,0 +1,163 @@
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pygame
+
+from main_screen import SCREEN_SIZE
+
+
+TITLE_DELAY_MS = 1000
+TITLE_FADE_MS = 230
+ART_SIZE = (1672, 941)
+START_BUTTON_AREA = pygame.Rect(612, 615, 449, 133)
+BUTTON_LABEL_AREA = pygame.Rect(692, 641, 288, 84)
+# Search region around the logo in source-image coordinates.
+TITLE_MASK_POINTS = (
+    (526, 383), (529, 340), (551, 314), (581, 298), (625, 297),
+    (659, 312), (674, 298), (700, 294), (727, 306), (738, 332),
+    (779, 325), (857, 325), (879, 336), (894, 311), (921, 308),
+    (939, 318), (951, 351), (960, 370), (961, 342), (978, 325),
+    (1061, 318), (1079, 324), (1101, 310), (1127, 309), (1145, 321),
+    (1154, 352), (1153, 499), (1140, 537), (1116, 552), (1091, 551),
+    (1069, 537), (1065, 488), (1022, 521), (992, 523), (965, 501),
+    (943, 516), (928, 539), (900, 543), (873, 533), (860, 519),
+    (833, 520), (815, 509), (791, 512), (766, 500), (741, 479),
+    (737, 543), (716, 564), (681, 572), (619, 569), (590, 558),
+    (580, 536), (582, 453), (553, 437), (535, 412),
+)
+
+
+def smooth_button_label(art: np.ndarray) -> None:
+    area = BUTTON_LABEL_AREA
+    label = art[area.top:area.bottom, area.left:area.right]
+    # Recover fractional coverage from the white artwork, including its edge pixels.
+    lightness = label.min(axis=2).astype(np.float32)
+    ink = np.clip((lightness - 75) / 145, 0, 1)
+    ink = cv2.GaussianBlur(ink, (3, 3), 0.55)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    stroke = cv2.dilate(ink, kernel)
+    stroke = cv2.GaussianBlur(stroke, (5, 5), 1.0)[:, :, None]
+    ink = ink[:, :, None]
+
+    outlined = label * (1 - stroke) + np.float32((34, 18, 12)) * stroke
+    label[:] = np.rint(outlined * (1 - ink) + np.float32((251, 250, 249)) * ink)
+
+
+def scale_mask_distance(mask: np.ndarray) -> np.ndarray:
+    inside = cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    outside = cv2.distanceTransform(cv2.bitwise_not(mask), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    distance = inside - outside
+    distance -= np.sign(distance) * 0.5
+    # Smooth the contour itself before sampling coverage at the display resolution.
+    distance = cv2.GaussianBlur(distance, (0, 0), 1.7)
+    return cv2.resize(distance, SCREEN_SIZE, interpolation=cv2.INTER_LINEAR) * (
+        SCREEN_SIZE[0] / ART_SIZE[0]
+    )
+
+
+def style_button(
+    source: np.ndarray, distance: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    # Replace the original frame with a thin, inset line on a clean brown edge.
+    vertical = np.linspace(0, 1, source.shape[0], dtype=np.float32)[:, None, None]
+    body_edge = (59, 29, 10) + (1 - vertical) ** 1.35 * (101, 63, 35)
+    original_weight = np.clip((distance - 14) / 14, 0, 1)[:, :, None]
+    body = body_edge * (1 - original_weight) + source * original_weight
+
+    line = np.clip(1.5 - np.abs(distance - 7), 0, 1)[:, :, None]
+    normal_gold = (205, 168, 121) - vertical * (43, 39, 31)
+    normal = body * (1 - line) + normal_gold * line
+
+    highlights = np.clip((body[:, :, :1] - 35) / 65, 0, 1)
+    hover_body = body + highlights * (27, 17, 9)
+    hover = hover_body * (1 - line) + np.float32((251, 213, 160)) * line
+    return np.rint(normal).astype(np.uint8), np.rint(np.clip(hover, 0, 255)).astype(np.uint8)
+
+
+def make_title_overlays(
+    title_art: pygame.Surface, button_rect: pygame.Rect
+) -> tuple[pygame.Surface, pygame.Surface]:
+    art = pygame.surfarray.array3d(title_art).transpose(1, 0, 2).copy()
+    region = pygame.Surface(ART_SIZE, pygame.SRCALPHA)
+    pygame.draw.polygon(region, (255, 255, 255, 255), TITLE_MASK_POINTS)
+    mask = pygame.surfarray.array_alpha(region).T.copy()
+    # The logo outline is darker than its cast shadow. Discard thin board lines.
+    mask[art[:, :, 0] >= 90] = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    outlines = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    contours, _ = cv2.findContours(outlines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    mask.fill(0)
+    cv2.drawContours(mask, [c for c in contours if cv2.contourArea(c) > 1000], -1, 255, cv2.FILLED)
+    cv2.ellipse(mask, (603, 363), (17, 15), -15, 0, 360, 0, cv2.FILLED)
+    title_distance = scale_mask_distance(mask)
+
+    region.fill((0, 0, 0, 0))
+    pygame.draw.rect(region, (255, 255, 255, 255), START_BUTTON_AREA, border_radius=43)
+    button_distance = scale_mask_distance(pygame.surfarray.array_alpha(region).T)
+    coverage = np.clip(0.5 + np.maximum(title_distance, button_distance) / 1.4, 0, 1)
+
+    smooth_button_label(art)
+    rgb = cv2.resize(art, SCREEN_SIZE, interpolation=cv2.INTER_CUBIC)
+    # Remove baked board colors from the partially covered dark logo edge.
+    edge = (title_distance > -0.7) & (title_distance < 2.5)
+    original_color_weight = np.clip((title_distance[edge] - 0.6) / 1.9, 0, 1)[:, None]
+    rgb[edge] = np.rint(
+        rgb[edge] * original_color_weight + np.float32((54, 25, 10)) * (1 - original_color_weight)
+    )
+
+    area = button_rect.inflate(4, 4)
+    rows = slice(area.top, area.bottom)
+    cols = slice(area.left, area.right)
+    button, hover_button = style_button(rgb[rows, cols], button_distance[rows, cols])
+    rgb[rows, cols] = button
+    rgba = np.dstack((rgb, np.rint(coverage * 255).astype(np.uint8)))
+    overlay = pygame.image.frombytes(rgba.tobytes(), SCREEN_SIZE, "RGBA").convert_alpha()
+
+    rgba[rows, cols, :3] = hover_button
+    hover_overlay = pygame.image.frombytes(rgba.tobytes(), SCREEN_SIZE, "RGBA").convert_alpha()
+    return overlay, hover_overlay
+
+
+class TitleScreen:
+    def __init__(self, assets_dir: Path) -> None:
+        title_art = pygame.image.load(assets_dir / "alkkagi_bg.png").convert()
+        clean_art = pygame.image.load(assets_dir / "alkkagi-intro-background.png").convert()
+        self.background = pygame.transform.smoothscale(clean_art, SCREEN_SIZE)
+        scale_x = SCREEN_SIZE[0] / ART_SIZE[0]
+        scale_y = SCREEN_SIZE[1] / ART_SIZE[1]
+        self.button_rect = pygame.Rect(
+            round(START_BUTTON_AREA.x * scale_x),
+            round(START_BUTTON_AREA.y * scale_y),
+            round(START_BUTTON_AREA.width * scale_x),
+            round(START_BUTTON_AREA.height * scale_y),
+        )
+        self.title, self.title_on_hover = make_title_overlays(title_art, self.button_rect)
+        self.started_at = pygame.time.get_ticks()
+
+    def controls_visible(self) -> bool:
+        return pygame.time.get_ticks() - self.started_at >= TITLE_DELAY_MS
+
+    def start_requested(self, event: pygame.event.Event) -> bool:
+        if not self.controls_visible():
+            return False
+        if event.type == pygame.KEYDOWN:
+            return event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
+        return (
+            event.type == pygame.MOUSEBUTTONUP
+            and event.button == 1
+            and self.button_rect.collidepoint(event.pos)
+        )
+
+    def draw(self, screen: pygame.Surface) -> None:
+        screen.blit(self.background, (0, 0))
+        visible_ms = pygame.time.get_ticks() - self.started_at - TITLE_DELAY_MS
+        if visible_ms < 0:
+            return
+
+        progress = min(visible_ms / TITLE_FADE_MS, 1.0)
+        opacity = round(255 * progress * progress * (3 - 2 * progress))
+        hovered = self.button_rect.collidepoint(pygame.mouse.get_pos())
+        overlay = self.title_on_hover if hovered else self.title
+        overlay.set_alpha(opacity)
+        screen.blit(overlay, (0, 0))
