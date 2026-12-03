@@ -12,20 +12,58 @@ from webcam import Webcam
 
 
 SCREEN_SIZE = (1920, 1080)
-BACKGROUND_COLOR = (43, 30, 22)
-BOARD_SIZE = (930, 930)
+BOARD_SIZE = 930
+BOARD_RENDER_SIZE = BOARD_SIZE * 2
+BOARD_CORNERS = ((626, 9), (1040, 10), (1050, 444), (614, 444))
+# Measured along the existing grid after the reference board is rectified.
+GRID_COLUMN_Y = (30, 465, 889)
+GRID_ROW_X = (32, 465, 898)
+GRID_COLUMNS = (
+    (92, 155, 218, 281, 343, 405, 467, 529, 591, 653, 716, 777, 839),
+    (96, 159, 222, 284, 346, 407, 469, 531, 592, 654, 716, 778, 838),
+    (99, 162, 225, 286, 348, 408, 470, 531, 593, 654, 716, 777, 837),
+)
+GRID_ROWS = (
+    (91, 152, 213, 274, 336, 398, 457, 517, 577, 639, 700, 762, 824),
+    (91, 151, 214, 274, 335, 396, 456, 516, 576, 638, 700, 763, 824),
+    (91, 151, 212, 273, 335, 396, 455, 515, 576, 638, 700, 762, 824),
+)
+GRID_DOTS = (
+    (157, 214), (468, 214), (716, 214),
+    (159, 457), (469, 456), (716, 456), (777, 456),
+    (161, 699), (162, 762), (470, 762), (716, 762),
+)
+# Rows ordered from the center of the board toward the player's edge.
+STONE_FORMATIONS = {
+    7: (3, 4),
+    8: (3, 5),
+    9: (4, 5),
+    10: (3, 4, 3),
+    11: (3, 5, 3),
+    12: (4, 5, 3),
+}
+STONE_RADIUS = 25
+STONE_CROPS = {
+    "백돌": (242, 249, 24),
+    "흑돌": (1464, 272, 21),
+}
+
+
+
+# Webcam panel (right of the board) and the hand-tracking status under it.
 WEBCAM_PANEL_WIDTH = 440
-WEBCAM_PLACEHOLDER_HEIGHT = 330
+WEBCAM_PLACEHOLDER_HEIGHT = 248  # same as a 16:9 camera image, so the status panel doesn't move
 WEBCAM_RADIUS = 14
 WEBCAM_BORDER_COLOR = (205, 168, 121)
 WEBCAM_EMPTY_COLOR = (28, 19, 14)
 WEBCAM_TEXT_COLOR = (205, 168, 121)
+STATUS_PANEL_HEIGHT = 262
 
-HAND_COLOR = (110, 200, 255)  # skeleton, flick arrow and status text for both hands
+HAND_COLOR = (110, 200, 255)  # skeleton, flick arrow and status text
 HAND_SLEEVE_COLOR = (66, 132, 214)
 # On-board hand size, from the real-world ratio of a go stone to an adult woman's hand,
 # fixed whatever the camera distance.
-STONE_DIAMETER_PX = 66  # stone diameter measured on the board image at BOARD_SIZE
+STONE_DIAMETER_PX = STONE_RADIUS * 2 + 1  # stone sprite diameter on the board
 STONE_DIAMETER_MM = 22.2  # standard go stone
 PALM_LENGTH_MM = 95  # average adult female hand, wrist to middle-finger knuckle
 HAND_SIZE = round(STONE_DIAMETER_PX * PALM_LENGTH_MM / STONE_DIAMETER_MM)  # wrist to middle knuckle, px
@@ -41,13 +79,6 @@ FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
 FLICK_ARROW_MAX = 380  # arrow length in board pixels at full power
 
-# Stones and the board grid (grid line positions measured on the source board image).
-GRID_FIRST = (49.5, 47.5)  # first vertical / horizontal grid line, source image pixels
-GRID_LAST = (761.5, 761.5)  # last vertical / horizontal grid line, source image pixels
-GRID_LINES = 13
-START_COLUMNS = range(4, 9)  # five stones per side on the middle columns
-START_ROWS = {"white": 1, "black": 11}
-
 # Making the target stone easy to see.
 HAND_OPACITY = 0.72  # the hand is drawn see-through so stones under it stay visible
 AIM_RADIUS = 2.4  # stone radii from the aim point within which a stone is marked as the target
@@ -55,15 +86,110 @@ AIM_RADIUS = 2.4  # stone radii from the aim point within which a stone is marke
 TARGET_COLOR = (255, 236, 120)
 
 
-def draw_shadow(surface: pygame.Surface, rect: pygame.Rect, radius: int) -> None:
-    shadow_rect = rect.move(0, 13)
-    for spread, opacity in ((36, 12), (24, 25), (12, 55), (0, 110)):
-        pygame.draw.rect(
-            surface,
-            (0, 0, 0, opacity),
-            shadow_rect.inflate(spread, spread),
-            border_radius=radius + spread // 2,
-        )
+def restore_board_grid(board: np.ndarray) -> np.ndarray:
+    columns = [list(zip(x, GRID_COLUMN_Y)) for x in zip(*GRID_COLUMNS)]
+    rows = [list(zip(GRID_ROW_X, y)) for y in zip(*GRID_ROWS)]
+    lines = [np.array(line, dtype=np.int32) for line in columns + rows]
+
+    # Remove the soft strokes before drawing their replacements, so no fringe remains.
+    cleanup = np.zeros(board.shape[:2], dtype=np.uint8)
+    cv2.polylines(cleanup, lines, False, 255, thickness=13)
+    for dot in GRID_DOTS:
+        cv2.circle(cleanup, dot, 8, 255, thickness=cv2.FILLED)
+    texture = cv2.inpaint(board, cleanup, 6, cv2.INPAINT_TELEA)
+
+    scale = 4
+    ink = np.zeros((BOARD_SIZE * scale, BOARD_SIZE * scale), dtype=np.uint8)
+    cv2.polylines(ink, [line * scale for line in lines], False, 215, thickness=8)
+    for x, y in GRID_DOTS:
+        cv2.circle(ink, (x * scale, y * scale), 4 * scale, 235, thickness=cv2.FILLED)
+    coverage = cv2.resize(ink, (BOARD_SIZE, BOARD_SIZE), interpolation=cv2.INTER_AREA)
+    alpha = coverage[:, :, None].astype(np.float32) / 255
+    restored = texture * (1 - alpha) + np.float32((67, 38, 23)) * alpha
+
+    # Keep the engraved border and fade the new strokes into their original endpoints.
+    distance = np.arange(BOARD_SIZE, dtype=np.float32)
+    fade_x = np.clip(np.minimum(distance - 35, 894 - distance) / 12, 0, 1)
+    fade_y = np.clip(np.minimum(distance - 32, 884 - distance) / 12, 0, 1)
+    fade = np.minimum(fade_y[:, None], fade_x[None, :])[:, :, None]
+    return np.rint(board * (1 - fade) + restored * fade).astype(np.uint8)
+
+
+def grid_intersection(column: int, row: int) -> tuple[int, int]:
+    column_x = [xs[column] for xs in GRID_COLUMNS]
+    row_y = [ys[row] for ys in GRID_ROWS]
+    x = column_x[1]
+    # The drawn lines are slightly sloped. Interpolate both until they agree
+    # at display-pixel precision.
+    for _ in range(3):
+        y = np.interp(x, GRID_ROW_X, row_y)
+        x = np.interp(y, GRID_COLUMN_Y, column_x)
+    return round(x), round(y)
+
+
+def load_board(assets_dir: Path) -> pygame.Surface:
+    reference = pygame.image.load(assets_dir / "ht_game2.png")
+    source = pygame.surfarray.array3d(reference).transpose(1, 0, 2).copy()
+    edge = BOARD_RENDER_SIZE - 1
+    square = ((0, 0), (edge, 0), (edge, edge), (0, edge))
+    transform = cv2.getPerspectiveTransform(np.float32(BOARD_CORNERS), np.float32(square))
+    render_size = (BOARD_RENDER_SIZE, BOARD_RENDER_SIZE)
+    board = cv2.warpPerspective(source, transform, render_size, flags=cv2.INTER_LANCZOS4)
+    softened = cv2.GaussianBlur(board, (0, 0), 3.2)
+    board = cv2.addWeighted(board, 2.15, softened, -1.15, 0)
+    board = cv2.resize(board, (BOARD_SIZE, BOARD_SIZE), interpolation=cv2.INTER_AREA)
+    board = restore_board_grid(board)
+    return pygame.image.frombytes(board.tobytes(), (BOARD_SIZE, BOARD_SIZE), "RGB").convert()
+
+
+def make_stone(table: pygame.Surface, crop: tuple[int, int, int]) -> pygame.Surface:
+    x, y, radius = crop
+    sample = table.subsurface((x - radius, y - radius, 2 * radius + 1, 2 * radius + 1))
+    diameter = STONE_RADIUS * 2 + 1
+    sample = pygame.transform.smoothscale(sample, (diameter, diameter)).convert_alpha()
+    offset = np.arange(diameter) - STONE_RADIUS
+    distance = np.hypot(offset[:, None], offset[None, :])
+    pygame.surfarray.pixels_alpha(sample)[:] = np.rint(
+        np.clip(STONE_RADIUS + 0.5 - distance, 0, 1) * 255
+    ).astype(np.uint8)
+
+    # A soft contact shadow makes the cutout sit on the wooden surface.
+    padding = 8
+    coordinates = np.arange(diameter + 2 * padding) - STONE_RADIUS - padding
+    shadow_distance = np.hypot(coordinates[:, None] + 1, coordinates[None, :] - 3)
+    sprite = pygame.Surface((len(coordinates), len(coordinates)), pygame.SRCALPHA)
+    sprite.fill((29, 12, 4))
+    pygame.surfarray.pixels_alpha(sprite)[:] = np.rint(
+        np.clip((STONE_RADIUS + 3 - shadow_distance) / 6, 0, 1) * 145
+    ).astype(np.uint8)
+    sprite.blit(sample, (padding, padding))
+    return sprite
+
+
+def make_counter_panel() -> pygame.Surface:
+    width, height = 246, 154
+    panel = pygame.Surface((width, height + 8), pygame.SRCALPHA)
+    frame = pygame.Rect(0, 0, width, height)
+    pygame.draw.rect(panel, (23, 11, 5, 165), frame.move(0, 6), border_radius=18)
+    pygame.draw.rect(panel, (43, 23, 14, 246), frame, border_radius=18)
+    pygame.draw.rect(panel, (194, 135, 77), frame, width=2, border_radius=18)
+    pygame.draw.rect(panel, (106, 66, 38), frame.inflate(-10, -10), width=1, border_radius=13)
+    pygame.draw.line(panel, (129, 85, 48), (37, 66), (width - 38, 66))
+    return panel
+
+
+def make_board_stone_shadow() -> pygame.Surface:
+    padding = 16
+    size = 2 * (STONE_RADIUS + padding) + 1
+    center = size // 2
+    opacity = np.zeros((size, size), dtype=np.uint8)
+    cv2.ellipse(opacity, (center, center), (STONE_RADIUS, STONE_RADIUS - 3), 0, 0, 360, 145, -1)
+    opacity = cv2.GaussianBlur(opacity, (0, 0), 4.5)
+
+    shadow = pygame.Surface((size, size), pygame.SRCALPHA)
+    shadow.fill((25, 12, 6))
+    pygame.surfarray.pixels_alpha(shadow)[:] = opacity.T
+    return shadow
 
 
 def play_area(frame_size: tuple[int, int]) -> tuple[float, float, float]:
@@ -183,7 +309,8 @@ class WebcamPanel:
             pygame.draw.circle(screen, (255, 255, 255), knuckles(hand.points) * scale + rect.topleft, 4)
             draw_hand(screen, hand.points * scale + rect.topleft, HAND_COLOR, self.tracker.is_charged(), 1)
 
-    def draw(self, screen: pygame.Surface) -> None:
+    def draw(self, screen: pygame.Surface) -> int:
+        """Draws the panel and returns its bottom edge."""
         frame = self.webcam.latest_frame()
         if frame is None:
             rect = self._rect(WEBCAM_PLACEHOLDER_HEIGHT)
@@ -197,40 +324,40 @@ class WebcamPanel:
             screen.blit(image, rect)
             self._draw_overlay(screen, rect, (frame.shape[1], frame.shape[0]))
         pygame.draw.rect(screen, WEBCAM_BORDER_COLOR, rect, width=3, border_radius=WEBCAM_RADIUS)
+        return rect.bottom
 
 
 class MainScreen:
-    def __init__(self, assets_dir: Path) -> None:
-        board = pygame.image.load(assets_dir / "alkkagi-board-empty.png").convert_alpha()
-        source_size = board.get_size()
-        self.board = pygame.transform.smoothscale(board, BOARD_SIZE)
+    def __init__(self, assets_dir: Path, stone_count: int) -> None:
+        self.board = load_board(assets_dir)
+        table = pygame.image.load(assets_dir / "alkkagi-game-table.png").convert()
+        self.background = pygame.transform.smoothscale(table, SCREEN_SIZE)
         center = (SCREEN_SIZE[0] // 2, SCREEN_SIZE[1] // 2)
         self.board_rect = self.board.get_rect(center=center)
 
-        self.shadow = pygame.Surface(SCREEN_SIZE, pygame.SRCALPHA)
-        draw_shadow(self.shadow, self.board_rect, 18)
-
-        # Grid line positions in board pixels, for placing stones.
-        scale = np.array(BOARD_SIZE) / np.array(source_size)
-        first, last = np.array(GRID_FIRST) * scale, np.array(GRID_LAST) * scale
-        self.grid_x = np.linspace(first[0], last[0], GRID_LINES)
-        self.grid_y = np.linspace(first[1], last[1], GRID_LINES)
-
-        size = (STONE_DIAMETER_PX, STONE_DIAMETER_PX)
-        self.stone_images = {
-            color: pygame.transform.smoothscale(
-                pygame.image.load(assets_dir / f"stone-{color}.png").convert_alpha(), size
-            )
-            for color in ("black", "white")
-        }
-        self.stone_shadow = pygame.Surface((STONE_DIAMETER_PX + 8, STONE_DIAMETER_PX + 8), pygame.SRCALPHA)
-        pygame.draw.ellipse(self.stone_shadow, (0, 0, 0, 70), self.stone_shadow.get_rect())
-        self.stones = StoneBoard(BOARD_SIZE, STONE_DIAMETER_PX)
+        self.stone_count = stone_count
+        self.stone_images = {side: make_stone(table, crop) for side, crop in STONE_CROPS.items()}
+        self.stone_shadow = make_board_stone_shadow()
+        self.stones = StoneBoard((BOARD_SIZE, BOARD_SIZE), STONE_DIAMETER_PX)
         self.reset_stones()
+        self.counter_panel = make_counter_panel()
+        font = pygame.font.SysFont("malgungothic,notosanscjkkr,applegothic", 34, bold=True)
+        self.labels = {side: font.render(side, True, (249, 229, 199)) for side in STONE_CROPS}
+        self.count_font = pygame.font.Font(None, 80)
+
+        self.shadow = pygame.Surface(SCREEN_SIZE, pygame.SRCALPHA)
+        shadow_rect = self.board_rect.move(0, 13)
+        for spread, opacity in ((36, 12), (24, 25), (12, 55), (0, 110)):
+            pygame.draw.rect(
+                self.shadow,
+                (0, 0, 0, opacity),
+                shadow_rect.inflate(spread, spread),
+                border_radius=18 + spread // 2,
+            )
 
         self.webcam = Webcam()
         self.tracker = HandTracker(self.webcam, assets_dir / "models" / "hand_landmarker.task")
-        self.font = pygame.font.Font(None, 34)
+        self.status_font = pygame.font.Font(None, 28)
         self.flicks: list[Flick] = []
         self.last_hit: tuple[Flick, Hit | None] | None = None
         self.hand_image: tuple | None = None  # (hand, charged, rendered image) of the last frame
@@ -241,10 +368,16 @@ class MainScreen:
         self.webcam_panel = WebcamPanel(panel_center_x, self.board_rect.top, self.webcam, self.tracker)
 
     def reset_stones(self) -> None:
+        """Places the starting formation for the chosen number of stones (board pixels)."""
         self.stones.clear()
-        for color, row in START_ROWS.items():
-            for column in START_COLUMNS:
-                self.stones.add_stone(color, (self.grid_x[column], self.grid_y[row]))
+        center_column = len(GRID_COLUMNS[1]) // 2
+        center_row = len(GRID_ROWS[1]) // 2
+        for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[self.stone_count]):
+            first_column = center_column - (stones_in_row - 1)
+            columns = range(first_column, first_column + stones_in_row * 2, 2)
+            for side, row in (("백돌", center_row - offset), ("흑돌", center_row + offset)):
+                for column in columns:
+                    self.stones.add_stone(side, grid_intersection(column, row))
 
     def handle_event(self, event: pygame.event.Event) -> None:
         if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
@@ -277,6 +410,13 @@ class MainScreen:
     # --- drawing --------------------------------------------------------------------------------
 
     def _draw_stones(self, screen: pygame.Surface) -> None:
+        # The table light comes from the upper right.
+        shadow_rect = self.stone_shadow.get_rect()
+        for stone in self.stones.stones:
+            if stone.on_board:
+                x, y = self.board_rect.topleft + stone.position
+                shadow_rect.center = (x - 7, y + 9)
+                screen.blit(self.stone_shadow, shadow_rect)
         for stone in self.stones.stones:
             center = self.board_rect.topleft + stone.position
             image = self.stone_images[stone.color]
@@ -285,9 +425,21 @@ class MainScreen:
                 t = min(stone.falling / FALL_TIME, 1.0)
                 image = pygame.transform.smoothscale_by(image, 1 - 0.45 * t)
                 image.set_alpha(round(255 * (1 - t)))
-            else:
-                screen.blit(self.stone_shadow, self.stone_shadow.get_rect(center=center + (3, 5)))
             screen.blit(image, image.get_rect(center=center))
+
+    def _draw_counters(self, screen: pygame.Surface) -> None:
+        for side, x in zip(STONE_CROPS, (247, 1673)):
+            panel = self.counter_panel.get_rect(midtop=(x, 619))
+            screen.blit(self.counter_panel, panel)
+            label = self.labels[side]
+            screen.blit(label, label.get_rect(center=(x, panel.top + 34)))
+            stone = self.stone_images[side]
+            remaining = sum(1 for s in self.stones.stones if s.color == side and s.on_board)
+            count = self.count_font.render(str(remaining), True, (255, 242, 217))
+            row_width = stone.get_width() + 8 + count.get_width()
+            stone_rect = stone.get_rect(midleft=(x - row_width // 2, panel.top + 108))
+            screen.blit(stone, stone_rect)
+            screen.blit(count, count.get_rect(midleft=(stone_rect.right + 8, stone_rect.centery)))
 
     def _draw_hand(self, screen: pygame.Surface, now: float) -> np.ndarray | None:
         """Draws the active hand (other hands in view are ignored); returns its on-screen points."""
@@ -344,9 +496,8 @@ class MainScreen:
             draw_arrow(overlay, start, start + flick.direction * length, color, 6)
         screen.blit(overlay, self.board_rect)
 
-    def _draw_status(self, screen: pygame.Surface) -> None:
-        x = self.webcam_panel.center_x - WEBCAM_PANEL_WIDTH // 2
-        y = self.board_rect.top + 300
+    def _draw_status(self, screen: pygame.Surface, top: int) -> None:
+        """Hand-tracking status under the webcam panel."""
         lines = []
         for hand in self.tracker.hands():
             distances = "  ".join(f"{n} {hand.thumb_distance(t):.2f}" for n, t in FLICK_FINGERS.items())
@@ -369,12 +520,19 @@ class MainScreen:
             else:
                 speed = float(np.linalg.norm(hit.velocity)) / self.stones.px_per_m
                 slide = self.stones.stop_distance_m(speed) * 100
-                lines.append((f"  hit {hit.stone.color}: {speed:.2f} m/s, slides ~{slide:.0f} cm", WEBCAM_TEXT_COLOR))
+                lines.append((f"  hit: {speed:.2f} m/s, slides ~{slide:.0f} cm", WEBCAM_TEXT_COLOR))
         lines.append(("", WEBCAM_TEXT_COLOR))
-        lines.append(("R: reset stones", IGNORED_HAND_COLOR))
+        lines.append(("R: reset stones   ESC: menu", IGNORED_HAND_COLOR))
+
+        panel = pygame.Rect(0, top, WEBCAM_PANEL_WIDTH, STATUS_PANEL_HEIGHT)
+        panel.centerx = self.webcam_panel.center_x
+        backdrop = pygame.Surface(panel.size, pygame.SRCALPHA)
+        pygame.draw.rect(backdrop, (23, 11, 5, 175), backdrop.get_rect(), border_radius=14)
+        screen.blit(backdrop, panel)
+        y = panel.top + 14
         for text, color in lines:
-            screen.blit(self.font.render(text, True, color or WEBCAM_TEXT_COLOR), (x, y))
-            y += 34
+            screen.blit(self.status_font.render(text, True, color), (panel.left + 16, y))
+            y += 26
 
     def draw(self, screen: pygame.Surface) -> None:
         now = time.monotonic()
@@ -384,16 +542,17 @@ class MainScreen:
         self.flicks.extend(flicks)
         self.stones.update(dt)
 
-        screen.fill(BACKGROUND_COLOR)
+        screen.blit(self.background, (0, 0))
         screen.blit(self.shadow, (0, 0))
         screen.blit(self.board, self.board_rect)
         self._draw_stones(screen)
+        self._draw_counters(screen)
         points = self._draw_hand(screen, now)
         self._draw_flicks(screen, now)
         if points is not None:
             self._draw_target(screen, points, now)
-        self.webcam_panel.draw(screen)
-        self._draw_status(screen)
+        panel_bottom = self.webcam_panel.draw(screen)
+        self._draw_status(screen, panel_bottom + 16)
 
     def close(self) -> None:
         self.tracker.close()

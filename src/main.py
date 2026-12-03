@@ -36,13 +36,25 @@ def main() -> None:
         running = True
         while running:
             for event in pygame.event.get():
-                if event.type == pygame.QUIT or (
-                    event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
-                ):
+                if event.type == pygame.QUIT:
                     running = False
                     break
-                if active_screen is title_screen and title_screen.start_requested(event):
-                    active_screen = MainScreen(ASSETS_DIR)
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                    if active_screen is not title_screen:
+                        if isinstance(active_screen, MainScreen):
+                            active_screen.close()  # stop the webcam and hand tracking threads
+                        active_screen = title_screen
+                        pygame.display.set_caption("Hand Tracking Alkkagi")
+                        continue
+                    if not title_screen.choosing_mode:
+                        running = False
+                        break
+                if active_screen is title_screen:
+                    match = title_screen.handle_event(event)
+                    if match is not None:
+                        mode, stone_count = match
+                        active_screen = MainScreen(ASSETS_DIR, stone_count)
+                        pygame.display.set_caption(f"Hand Tracking Alkkagi - {mode}")
                 elif isinstance(active_screen, MainScreen):
                     active_screen.handle_event(event)
 
