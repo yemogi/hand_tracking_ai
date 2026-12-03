@@ -58,6 +58,7 @@ WEBCAM_BORDER_COLOR = (205, 168, 121)
 WEBCAM_EMPTY_COLOR = (28, 19, 14)
 WEBCAM_TEXT_COLOR = (205, 168, 121)
 STATUS_PANEL_HEIGHT = 262
+KOREAN_FONTS = "malgungothic,notosanscjkkr,applegothic"
 
 HAND_COLOR = (110, 200, 255)  # skeleton, flick arrow and status text
 HAND_SLEEVE_COLOR = (66, 132, 214)
@@ -178,6 +179,33 @@ def make_counter_panel() -> pygame.Surface:
     return panel
 
 
+def make_controls_panel(assets_dir: Path) -> pygame.Surface:
+    panel = pygame.Surface((WEBCAM_PANEL_WIDTH, 196), pygame.SRCALPHA)
+    paper = pygame.Rect(0, 0, panel.get_width(), panel.get_height() - 6)
+    ink = (63, 35, 22)
+    pygame.draw.rect(panel, (27, 13, 6, 155), paper.move(0, 6), border_radius=16)
+    pygame.draw.rect(panel, (232, 201, 159), paper, border_radius=16)
+    pygame.draw.rect(panel, (185, 139, 96), paper, width=2, border_radius=16)
+
+    heading_font = pygame.font.SysFont(KOREAN_FONTS, 26, bold=True)
+    body_font = pygame.font.SysFont(KOREAN_FONTS, 24, bold=True)
+    heading = heading_font.render("조작 방법", True, (255, 242, 217))
+    heading_rect = heading.get_rect(midleft=(29, 35))
+    pygame.draw.rect(panel, ink, heading_rect.inflate(24, 10), border_radius=15)
+    panel.blit(heading, heading_rect)
+    for index, line in enumerate((
+        "카메라에 손이 보이도록 올리고,",
+        "엄지와 검지로 알을 튕겨 보세요!",
+    )):
+        panel.blit(body_font.render(line, True, ink), (23, 114 + 34 * index))
+
+    drawing = pygame.image.load(assets_dir / "alkkagi-controls-gesture.png").convert_alpha()
+    drawing = drawing.subsurface(drawing.get_bounding_rect(min_alpha=32))
+    drawing = pygame.transform.smoothscale_by(drawing, 102 / drawing.get_height())
+    panel.blit(drawing, drawing.get_rect(topright=(panel.get_width() - 23, 6)))
+    return panel
+
+
 def make_board_stone_shadow() -> pygame.Surface:
     padding = 16
     size = 2 * (STONE_RADIUS + padding) + 1
@@ -285,8 +313,9 @@ class WebcamPanel:
     def _frame_image(self, frame: np.ndarray) -> pygame.Surface:
         if frame is self._source and self._image is not None:
             return self._image
-        height = round(WEBCAM_PANEL_WIDTH * frame.shape[0] / frame.shape[1])
-        size = (WEBCAM_PANEL_WIDTH, height)
+        height, width = frame.shape[:2]
+        scale = WEBCAM_PANEL_WIDTH / max(width, height)
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
         rgb = cv2.cvtColor(cv2.resize(frame, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
         image = pygame.Surface(size, pygame.SRCALPHA)
         image.blit(pygame.image.frombuffer(rgb.tobytes(), size, "RGB"), (0, 0))
@@ -341,7 +370,7 @@ class MainScreen:
         self.stones = StoneBoard((BOARD_SIZE, BOARD_SIZE), STONE_DIAMETER_PX)
         self.reset_stones()
         self.counter_panel = make_counter_panel()
-        font = pygame.font.SysFont("malgungothic,notosanscjkkr,applegothic", 34, bold=True)
+        font = pygame.font.SysFont(KOREAN_FONTS, 34, bold=True)
         self.labels = {side: font.render(side, True, (249, 229, 199)) for side in STONE_CROPS}
         self.count_font = pygame.font.Font(None, 80)
 
@@ -366,6 +395,8 @@ class MainScreen:
         # Center the webcam panel in the space to the right of the board.
         panel_center_x = (self.board_rect.right + SCREEN_SIZE[0]) // 2
         self.webcam_panel = WebcamPanel(panel_center_x, self.board_rect.top, self.webcam, self.tracker)
+        self.controls_panel = make_controls_panel(assets_dir)
+        self.controls_rect = self.controls_panel.get_rect(midbottom=(panel_center_x, self.board_rect.bottom))
 
     def reset_stones(self) -> None:
         """Places the starting formation for the chosen number of stones (board pixels)."""
@@ -553,6 +584,7 @@ class MainScreen:
             self._draw_target(screen, points, now)
         panel_bottom = self.webcam_panel.draw(screen)
         self._draw_status(screen, panel_bottom + 16)
+        screen.blit(self.controls_panel, self.controls_rect)
 
     def close(self) -> None:
         self.tracker.close()
