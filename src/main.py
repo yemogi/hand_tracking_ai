@@ -21,13 +21,22 @@ def main() -> None:
         running = True
         while running:
             for event in pygame.event.get():
-                if event.type == pygame.QUIT or (
-                    event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
-                ):
+                if event.type == pygame.QUIT:
                     running = False
                     break
-                if active_screen is title_screen and title_screen.start_requested(event):
-                    active_screen = MainScreen(ASSETS_DIR)
+                if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                    if active_screen is not title_screen:
+                        active_screen = title_screen
+                        pygame.display.set_caption("Hand Tracking Alkkagi")
+                        continue
+                    if not title_screen.choosing_mode:
+                        running = False
+                        break
+                if active_screen is title_screen:
+                    mode = title_screen.handle_event(event)
+                    if mode is not None:
+                        active_screen = MainScreen(ASSETS_DIR)
+                        pygame.display.set_caption(f"Hand Tracking Alkkagi - {mode}")
 
             if not running:
                 break
