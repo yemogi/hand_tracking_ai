@@ -33,9 +33,10 @@ def main() -> None:
                         running = False
                         break
                 if active_screen is title_screen:
-                    mode = title_screen.handle_event(event)
-                    if mode is not None:
-                        active_screen = MainScreen(ASSETS_DIR)
+                    match = title_screen.handle_event(event)
+                    if match is not None:
+                        mode, stone_count = match
+                        active_screen = MainScreen(ASSETS_DIR, stone_count)
                         pygame.display.set_caption(f"Hand Tracking Alkkagi - {mode}")
 
             if not running:
