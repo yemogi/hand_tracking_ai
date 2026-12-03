@@ -5,11 +5,19 @@ The simulation runs in board pixels but every constant is a real-world value, co
 moves a stone as far as it would on a real board.
 """
 
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass
+from itertools import combinations
 
 import numpy as np
-import pymunk
+from pygame import Vector2
+
+try:
+    import pymunk
+except ImportError:
+    pymunk = None
 
 
 STONE_DIAMETER_M = 0.0222  # standard go stone
@@ -31,10 +39,16 @@ FALL_TIME = 0.35  # seconds a stone takes to drop off the board edge
 
 
 @dataclass
+class CircleBody:
+    position: Vector2
+    velocity: Vector2
+
+
+@dataclass
 class Stone:
     color: str  # "black" or "white"
-    body: pymunk.Body
-    shape: pymunk.Circle
+    body: pymunk.Body | CircleBody
+    shape: pymunk.Circle | None = None
     falling: float | None = None  # seconds since it went over the edge
 
     @property
@@ -58,30 +72,34 @@ class StoneBoard:
         self.size = size
         self.px_per_m = stone_diameter_px / STONE_DIAMETER_M
         self.radius = stone_diameter_px / 2
-        self.space = pymunk.Space()
+        self.space = pymunk.Space() if pymunk is not None else None
         self.stones: list[Stone] = []
         self._accumulator = 0.0
 
     def add_stone(self, color: str, position: tuple[float, float]) -> Stone:
-        body = pymunk.Body(STONE_MASS_KG, pymunk.moment_for_circle(STONE_MASS_KG, 0, self.radius))
-        body.position = position
-        shape = pymunk.Circle(body, self.radius)
-        shape.elasticity = STONE_ELASTICITY
-        shape.friction = 0.0  # no spin transfer between stones
-        self.space.add(body, shape)
-        stone = Stone(color, body, shape)
+        if self.space is None:
+            stone = Stone(color, CircleBody(Vector2(position), Vector2()))
+        else:
+            body = pymunk.Body(STONE_MASS_KG, pymunk.moment_for_circle(STONE_MASS_KG, 0, self.radius))
+            body.position = position
+            shape = pymunk.Circle(body, self.radius)
+            shape.elasticity = STONE_ELASTICITY
+            shape.friction = 0.0  # no spin transfer between stones
+            self.space.add(body, shape)
+            stone = Stone(color, body, shape)
         self.stones.append(stone)
         return stone
 
     def clear(self) -> None:
-        for stone in self.stones:
-            if stone.body in self.space.bodies:
-                self.space.remove(stone.body, stone.shape)
+        if self.space is not None:
+            for stone in self.stones:
+                if stone.on_board:
+                    self.space.remove(stone.body, stone.shape)
         self.stones = []
 
     @property
     def moving(self) -> bool:
-        return any(s.on_board and s.body.velocity.length > 0 for s in self.stones)
+        return any(s.on_board and any(s.body.velocity) for s in self.stones)
 
     # --- flicking -------------------------------------------------------------------------------
 
@@ -129,7 +147,8 @@ class StoneBoard:
         #   v_stone = (1 + e) * m_f / (m_f + m_s) * v_finger
         stone_speed = (1 + FINGER_ELASTICITY) * finger_mass / (finger_mass + STONE_MASS_KG) * approach
         velocity = normal * stone_speed * self.px_per_m
-        stone.body.velocity = tuple(np.array(stone.body.velocity) + velocity)
+        body_velocity = stone.body.velocity
+        stone.body.velocity = body_velocity + type(body_velocity)(*velocity)
         return Hit(stone, contact, velocity)
 
     def stop_distance_m(self, speed_m: float) -> float:
@@ -151,22 +170,53 @@ class StoneBoard:
     def _step(self, dt: float) -> None:
         deceleration = SLIDING_FRICTION * GRAVITY * self.px_per_m * dt  # px/s lost per step
         stop = STOP_SPEED_M * self.px_per_m
-        for stone in self.stones:
-            if not stone.on_board:
-                continue
+        on_board = [stone for stone in self.stones if stone.on_board]
+        for stone in on_board:
             velocity = stone.body.velocity
-            speed = velocity.length
+            speed = math.hypot(*velocity)
             if speed <= max(deceleration, stop):
-                stone.body.velocity = (0, 0)
+                stone.body.velocity = velocity * 0
             else:
                 stone.body.velocity = velocity * ((speed - deceleration) / speed)
-            stone.body.angular_velocity = 0
-        self.space.step(dt)
+            if self.space is not None:
+                stone.body.angular_velocity = 0
+
+        if self.space is None:
+            self._step_circles(on_board, dt)
+        else:
+            self.space.step(dt)
+
         width, height = self.size
-        for stone in self.stones:
+        for stone in on_board:
             x, y = stone.body.position
-            if stone.on_board and not (0 <= x <= width and 0 <= y <= height):
+            if not (0 <= x <= width and 0 <= y <= height):
                 # The center went past the board edge: the stone tips over and falls off.
                 stone.falling = 0.0
-                self.space.remove(stone.body, stone.shape)
+                if self.space is not None:
+                    self.space.remove(stone.body, stone.shape)
         self.stones = [s for s in self.stones if s.falling is None or s.falling < FALL_TIME]
+
+    def _step_circles(self, stones: list[Stone], dt: float) -> None:
+        for stone in stones:
+            stone.body.position += stone.body.velocity * dt
+
+        diameter = 2 * self.radius
+        for first, second in combinations(stones, 2):
+            a, b = first.body, second.body
+            delta = b.position - a.position
+            distance_squared = delta.length_squared()
+            if distance_squared > diameter * diameter:
+                continue
+
+            distance = math.sqrt(distance_squared)
+            normal = delta / distance if distance else Vector2(1, 0)
+            correction = normal * ((diameter - distance) / 2)
+            a.position -= correction
+            b.position += correction
+
+            # Both stones have equal mass and no spin transfer.
+            approach = (a.velocity - b.velocity).dot(normal)
+            if approach > 0:
+                impulse = normal * ((1 + STONE_ELASTICITY**2) * approach / 2)
+                a.velocity -= impulse
+                b.velocity += impulse
