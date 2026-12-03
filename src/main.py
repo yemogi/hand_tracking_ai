@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pygame
@@ -9,13 +10,27 @@ from title_screen import TitleScreen
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
 
 
+def enable_dpi_awareness() -> None:
+    """Stops Windows display scaling from enlarging the window past the screen edges."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # per-monitor DPI aware
+    except (AttributeError, OSError):
+        ctypes.windll.user32.SetProcessDPIAware()
+
+
 def main() -> None:
+    enable_dpi_awareness()
     pygame.init()
+    active_screen: TitleScreen | MainScreen | None = None
     try:
         screen = pygame.display.set_mode(SCREEN_SIZE, pygame.SCALED)
         pygame.display.set_caption("Hand Tracking Alkkagi")
         title_screen = TitleScreen(ASSETS_DIR)
-        active_screen: TitleScreen | MainScreen = title_screen
+        active_screen = title_screen
         clock = pygame.time.Clock()
 
         running = True
@@ -28,6 +43,8 @@ def main() -> None:
                     break
                 if active_screen is title_screen and title_screen.start_requested(event):
                     active_screen = MainScreen(ASSETS_DIR)
+                elif isinstance(active_screen, MainScreen):
+                    active_screen.handle_event(event)
 
             if not running:
                 break
@@ -35,6 +52,8 @@ def main() -> None:
             pygame.display.flip()
             clock.tick(60)
     finally:
+        if isinstance(active_screen, MainScreen):
+            active_screen.close()
         pygame.quit()
 
 
