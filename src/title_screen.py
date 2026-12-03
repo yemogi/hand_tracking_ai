@@ -13,6 +13,8 @@ ART_SIZE = (1672, 941)
 START_BUTTON_AREA = pygame.Rect(612, 615, 449, 133)
 BUTTON_LABEL_AREA = pygame.Rect(692, 641, 288, 84)
 MATCH_MODES = ("1인 대전", "2인 대전", "2인 대전(네트워크)")
+STONE_COUNTS = tuple(range(7, 13))
+CONFIRM_KEYS = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
 LABEL_COLOR = (251, 250, 249)
 LABEL_OUTLINE_COLOR = (34, 18, 12)
 # Search region around the logo in source-image coordinates.
@@ -155,12 +157,23 @@ class TitleScreen:
         )
         self.title, self.title_on_hover = make_title_overlays(title_art, self.button_rect)
         self.choosing_mode = False
-        self.focused_mode = 0
+        self.selected_mode: str | None = None
+        self.focused_button = 0
         font = pygame.font.SysFont("malgungothic,notosanscjkkr,applegothic", 38, bold=True)
         self.mode_labels = [make_mode_label(font, mode) for mode in MATCH_MODES]
         mode_button = pygame.Rect(0, 0, 390, 112)
         mode_button.center = self.button_rect.center
         self.mode_buttons = [mode_button.move(offset, 0) for offset in (-414, 0, 414)]
+
+        self.count_heading = make_mode_label(font, "바둑알 개수 선택")
+        self.count_labels = [make_mode_label(font, f"{count}개") for count in STONE_COUNTS]
+        count_button = pygame.Rect(0, 0, 280, 78)
+        count_button.center = self.button_rect.center
+        self.count_buttons = [
+            count_button.move(x_offset, y_offset)
+            for y_offset in (-12, 80, 172)
+            for x_offset in (-152, 152)
+        ]
         self.started_at = pygame.time.get_ticks()
 
     def controls_visible(self) -> bool:
@@ -170,34 +183,52 @@ class TitleScreen:
         if not self.controls_visible():
             return False
         if event.type == pygame.KEYDOWN:
-            return event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
+            return event.key in CONFIRM_KEYS
         return (
             event.type == pygame.MOUSEBUTTONUP
             and event.button == 1
             and self.button_rect.collidepoint(event.pos)
         )
 
-    def handle_event(self, event: pygame.event.Event) -> str | None:
+    def handle_event(self, event: pygame.event.Event) -> tuple[str, int] | None:
         if not self.choosing_mode:
             if self.start_requested(event):
                 self.choosing_mode = True
-                self.focused_mode = 0
+                self.focused_button = 0
             return None
 
+        buttons = self.mode_buttons if self.selected_mode is None else self.count_buttons
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
-                self.choosing_mode = False
-            elif event.key in (pygame.K_LEFT, pygame.K_RIGHT):
+                if self.selected_mode is None:
+                    self.choosing_mode = False
+                else:
+                    self.focused_button = MATCH_MODES.index(self.selected_mode)
+                    self.selected_mode = None
+                return None
+            if event.key in (pygame.K_LEFT, pygame.K_RIGHT):
                 step = -1 if event.key == pygame.K_LEFT else 1
-                self.focused_mode = (self.focused_mode + step) % len(MATCH_MODES)
-            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                return MATCH_MODES[self.focused_mode]
+                self.focused_button = (self.focused_button + step) % len(buttons)
+            elif self.selected_mode is not None and event.key in (pygame.K_UP, pygame.K_DOWN):
+                step = -2 if event.key == pygame.K_UP else 2
+                self.focused_button = (self.focused_button + step) % len(buttons)
+            if event.key not in CONFIRM_KEYS:
+                return None
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-            for index, rect in enumerate(self.mode_buttons):
+            for index, rect in enumerate(buttons):
                 if rect.collidepoint(event.pos):
-                    self.focused_mode = index
-                    return MATCH_MODES[index]
-        return None
+                    self.focused_button = index
+                    break
+            else:
+                return None
+        else:
+            return None
+
+        if self.selected_mode is None:
+            self.selected_mode = MATCH_MODES[self.focused_button]
+            self.focused_button = 0
+            return None
+        return self.selected_mode, STONE_COUNTS[self.focused_button]
 
     def draw(self, screen: pygame.Surface) -> None:
         screen.blit(self.background, (0, 0))
@@ -215,9 +246,19 @@ class TitleScreen:
         if self.choosing_mode:
             area = self.button_rect.inflate(8, 8)
             screen.blit(self.background, area, area)
-            for rect, label in zip(self.mode_buttons, self.mode_labels):
-                highlighted = rect.collidepoint(mouse_position)
-                fill = (130, 77, 43) if highlighted else (87, 47, 27)
+            if self.selected_mode is None:
+                buttons, labels = self.mode_buttons, self.mode_labels
+            else:
+                buttons, labels = self.count_buttons, self.count_labels
+                heading_rect = self.count_heading.get_rect(
+                    midbottom=(self.button_rect.centerx, buttons[0].top - 14)
+                )
+                screen.blit(self.count_heading, heading_rect)
+            for index, (rect, label) in enumerate(zip(buttons, labels)):
+                hovered = rect.collidepoint(mouse_position)
+                focused = self.selected_mode is not None and index == self.focused_button
+                highlighted = hovered or focused
+                fill = (130, 77, 43) if hovered else (87, 47, 27)
                 border = (251, 213, 160) if highlighted else (205, 168, 121)
                 pygame.draw.rect(screen, fill, rect, border_radius=30)
                 pygame.draw.rect(screen, border, rect.inflate(-10, -10), width=2, border_radius=25)

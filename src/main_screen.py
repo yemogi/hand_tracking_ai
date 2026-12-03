@@ -10,6 +10,8 @@ BOARD_SIZE = 930
 BOARD_RENDER_SIZE = BOARD_SIZE * 2
 BOARD_CORNERS = ((626, 9), (1040, 10), (1050, 444), (614, 444))
 # Measured along the existing grid after the reference board is rectified.
+GRID_COLUMN_Y = (30, 465, 889)
+GRID_ROW_X = (32, 465, 898)
 GRID_COLUMNS = (
     (92, 155, 218, 281, 343, 405, 467, 529, 591, 653, 716, 777, 839),
     (96, 159, 222, 284, 346, 407, 469, 531, 592, 654, 716, 778, 838),
@@ -25,6 +27,15 @@ GRID_DOTS = (
     (159, 457), (469, 456), (716, 456), (777, 456),
     (161, 699), (162, 762), (470, 762), (716, 762),
 )
+# Rows ordered from the center of the board toward the player's edge.
+STONE_FORMATIONS = {
+    7: (3, 4),
+    8: (3, 5),
+    9: (4, 5),
+    10: (3, 4, 3),
+    11: (3, 5, 3),
+    12: (4, 5, 3),
+}
 STONE_RADIUS = 25
 STONE_CROPS = {
     "백돌": (242, 249, 24),
@@ -33,8 +44,8 @@ STONE_CROPS = {
 
 
 def restore_board_grid(board: np.ndarray) -> np.ndarray:
-    columns = [list(zip(x, (30, 465, 889))) for x in zip(*GRID_COLUMNS)]
-    rows = [list(zip((32, 465, 898), y)) for y in zip(*GRID_ROWS)]
+    columns = [list(zip(x, GRID_COLUMN_Y)) for x in zip(*GRID_COLUMNS)]
+    rows = [list(zip(GRID_ROW_X, y)) for y in zip(*GRID_ROWS)]
     lines = [np.array(line, dtype=np.int32) for line in columns + rows]
 
     # Remove the soft strokes before drawing their replacements, so no fringe remains.
@@ -59,6 +70,18 @@ def restore_board_grid(board: np.ndarray) -> np.ndarray:
     fade_y = np.clip(np.minimum(distance - 32, 884 - distance) / 12, 0, 1)
     fade = np.minimum(fade_y[:, None], fade_x[None, :])[:, :, None]
     return np.rint(board * (1 - fade) + restored * fade).astype(np.uint8)
+
+
+def grid_intersection(column: int, row: int) -> tuple[int, int]:
+    column_x = [xs[column] for xs in GRID_COLUMNS]
+    row_y = [ys[row] for ys in GRID_ROWS]
+    x = column_x[1]
+    # The drawn lines are slightly sloped. Interpolate both until they agree
+    # at display-pixel precision.
+    for _ in range(3):
+        y = np.interp(x, GRID_ROW_X, row_y)
+        x = np.interp(y, GRID_COLUMN_Y, column_x)
+    return round(x), round(y)
 
 
 def load_board(assets_dir: Path) -> pygame.Surface:
@@ -127,17 +150,23 @@ def make_board_stone_shadow() -> pygame.Surface:
 
 
 class MainScreen:
-    def __init__(self, assets_dir: Path) -> None:
+    def __init__(self, assets_dir: Path, stone_count: int) -> None:
         self.board = load_board(assets_dir)
         table = pygame.image.load(assets_dir / "alkkagi-game-table.png").convert()
         self.background = pygame.transform.smoothscale(table, SCREEN_SIZE)
         center = (SCREEN_SIZE[0] // 2, SCREEN_SIZE[1] // 2)
         self.board_rect = self.board.get_rect(center=center)
 
-        self.stones = {
-            "백돌": [(self.board_rect.left + 158, center[1] + offset) for offset in (-190, -66, 56, 180)],
-            "흑돌": [(self.board_rect.right - 152, center[1] + offset) for offset in (-190, -66, 56, 180)],
-        }
+        center_column = len(GRID_COLUMNS[1]) // 2
+        center_row = len(GRID_ROWS[1]) // 2
+        self.stones: dict[str, list[tuple[int, int]]] = {"백돌": [], "흑돌": []}
+        for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[stone_count]):
+            first_column = center_column - (stones_in_row - 1)
+            columns = range(first_column, first_column + stones_in_row * 2, 2)
+            for side, row in (("백돌", center_row - offset), ("흑돌", center_row + offset)):
+                for column in columns:
+                    x, y = grid_intersection(column, row)
+                    self.stones[side].append((self.board_rect.left + x, self.board_rect.top + y))
         self.stone_images = {side: make_stone(table, crop) for side, crop in STONE_CROPS.items()}
         self.stone_shadow = make_board_stone_shadow()
         self.counter_panel = make_counter_panel()
