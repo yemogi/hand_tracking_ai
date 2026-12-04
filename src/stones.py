@@ -30,12 +30,27 @@ STOP_SPEED_M = 0.005  # m/s; slower stones are stopped
 # The flicking finger, modeled as a small mass hitting the stone.
 FINGER_MASS_KG = {"index": 0.010, "middle": 0.012, "thumb": 0.016}  # effective mass of the flicking digit
 FINGER_ELASTICITY = 0.5  # restitution between a fingertip (soft) and a stone
-FINGER_RADIUS_M = 0.008  # fingertip half-width
-FINGER_TRAVEL_M = 0.05  # how far the tip travels during a flick; stones further along are missed
-MAX_FINGER_SPEED = 5.0  # m/s; caps tracking glitches
+FOLLOW_THROUGH_M = 0.03  # the fingertip keeps going this far past its last tracked position
+# Fingertip speed at impact, from the flick's power (0-1). A real flick hits at a few m/s, which the
+# camera can't measure directly (see hand_tracking.FULL_POWER_SPEED).
+STRIKE_SPEED_MIN = 0.4  # m/s at the weakest flick: the stone slides a few cm
+STRIKE_SPEED_MAX = 2.4  # m/s at full power: the stone crosses the whole board
+# Hit range: the drawn fingertip, widened by this margin, sweeps its path; MediaPipe places the
+# fingertip only to within several millimetres, and the stone is also hit by the finger pad, not a point.
+HIT_MARGIN_M = 0.006
+OFF_CENTER_EFFECT = 0.35  # how much an off-center hit turns the stone sideways (0: never, 1: rigid physics)
 
 SUBSTEP = 1 / 480  # seconds; small enough that fast stones can't pass through each other
 FALL_TIME = 0.35  # seconds a stone takes to drop off the board edge
+
+
+def stone_speed_m(power: float, finger: str = "index", impact: float = 1.0) -> float:
+    """Speed (m/s) a resting stone gets from a flick of `power` (0-1); `impact` < 1 for glancing hits."""
+    strike_speed = STRIKE_SPEED_MIN + (STRIKE_SPEED_MAX - STRIKE_SPEED_MIN) * min(max(power, 0.0), 1.0)
+    finger_mass = FINGER_MASS_KG.get(finger, FINGER_MASS_KG["index"])
+    # 1D collision of the finger (mass m_f) with a resting stone (m_s), restitution e:
+    #   v_stone = (1 + e) * m_f / (m_f + m_s) * v_finger
+    return (1 + FINGER_ELASTICITY) * finger_mass / (finger_mass + STONE_MASS_KG) * strike_speed * impact
 
 
 @dataclass
@@ -101,55 +116,81 @@ class StoneBoard:
     def moving(self) -> bool:
         return any(s.on_board and any(s.body.velocity) for s in self.stones)
 
+    @property
+    def settled(self) -> bool:
+        """True when every stone has stopped and none is still dropping off the edge."""
+        return not self.moving and all(s.on_board for s in self.stones)
+
+    def count(self, color: str) -> int:
+        return sum(1 for s in self.stones if s.color == color and s.on_board)
+
     # --- flicking -------------------------------------------------------------------------------
 
-    def find_hit(self, origin: np.ndarray, direction: np.ndarray) -> tuple[Stone, np.ndarray] | None:
-        """The first stone the fingertip runs into when it moves from `origin` along `direction`,
-        with the fingertip position at contact. Both in board pixels."""
-        d = direction / max(float(np.linalg.norm(direction)), 1e-9)
-        reach = self.radius + FINGER_RADIUS_M * self.px_per_m
-        travel = FINGER_TRAVEL_M * self.px_per_m
-        best: tuple[float, Stone] | None = None
-        for stone in self.stones:
-            if not stone.on_board:
-                continue
-            rel = stone.position - origin
-            along = float(rel @ d)
-            miss2 = float(rel @ rel) - along * along
-            if along < 0 and float(rel @ rel) > reach * reach:
-                continue  # behind the finger
-            if miss2 > reach * reach:
-                continue  # passes beside it
-            # Path length until the fingertip touches the stone (0 if it already touches it).
-            s = max(along - math.sqrt(reach * reach - miss2), 0.0)
-            if s <= travel and (best is None or s < best[0]):
-                best = (s, stone)
-        if best is None:
-            return None
-        return best[1], origin + d * best[0]
+    def flick(
+        self, path: list[np.ndarray], tip_radius: float, power: float, finger: str,
+        colors: tuple[str, ...] | None = None,
+    ) -> Hit | None:
+        """Sweeps the drawn fingertip (a circle of `tip_radius` px plus HIT_MARGIN_M) along `path`
+        (board pixels, as drawn frame by frame during the flick) and strikes the first stone it
+        touches with a fingertip speed set by `power` (0-1). With `colors`, only stones of those
+        colors can be hit; the fingertip passes over the others.
 
-    def flick(self, origin: np.ndarray, direction: np.ndarray, speed_m: float, finger: str) -> Hit | None:
-        """Applies a flick: fingertip at `origin` moving along `direction` at `speed_m` (m/s)."""
-        found = self.find_hit(origin, direction)
+        The stone is pushed mostly along the fingertip's movement at that moment, turned toward the
+        contact normal by OFF_CENTER_EFFECT, and hit softer the more glancing the contact is."""
+        found = self._first_contact(path, tip_radius + HIT_MARGIN_M * self.px_per_m, colors)
         if found is None:
             return None
-        stone, contact = found
-        d = direction / max(float(np.linalg.norm(direction)), 1e-9)
+        stone, contact, moving = found
         normal = stone.position - contact
         normal /= max(float(np.linalg.norm(normal)), 1e-9)
-        # Only the finger's velocity along the contact normal pushes the stone, along that normal:
-        # a glancing hit sends the stone off at an angle, and slower.
-        approach = min(speed_m, MAX_FINGER_SPEED) * float(d @ normal)
-        if approach <= 0:
-            return None
-        finger_mass = FINGER_MASS_KG.get(finger, FINGER_MASS_KG["index"])
-        # 1D collision of the finger (mass m_f) with a resting stone (m_s), restitution e:
-        #   v_stone = (1 + e) * m_f / (m_f + m_s) * v_finger
-        stone_speed = (1 + FINGER_ELASTICITY) * finger_mass / (finger_mass + STONE_MASS_KG) * approach
-        velocity = normal * stone_speed * self.px_per_m
+        facing = max(float(moving @ normal), 0.0)
+        push = moving + (normal - moving) * OFF_CENTER_EFFECT
+        push /= max(float(np.linalg.norm(push)), 1e-9)
+        impact = 1 - OFF_CENTER_EFFECT * (1 - facing)
+        velocity = push * stone_speed_m(power, finger, impact) * self.px_per_m
         body_velocity = stone.body.velocity
         stone.body.velocity = body_velocity + type(body_velocity)(*velocity)
         return Hit(stone, contact, velocity)
+
+    def strike(self, stone: Stone, direction: np.ndarray, power: float, finger: str = "index") -> Hit:
+        """A clean, head-on flick of `stone` along `direction` at `power` (0-1), as the computer
+        player plays it."""
+        direction = np.asarray(direction, dtype=float)
+        direction = direction / max(float(np.linalg.norm(direction)), 1e-9)
+        velocity = direction * stone_speed_m(power, finger) * self.px_per_m
+        stone.body.velocity = type(stone.body.velocity)(*velocity)
+        return Hit(stone, stone.position - direction * self.radius, velocity)
+
+    def _first_contact(self, path: list[np.ndarray], tip_radius: float, colors: tuple[str, ...] | None = None):
+        """(stone, fingertip center at contact, unit movement direction) for the first stone the
+        swept fingertip touches, or None."""
+        reach = self.radius + tip_radius
+        for p0, p1 in zip(path, path[1:]):
+            step = p1 - p0
+            length = float(np.linalg.norm(step))
+            if length < 1e-6:
+                continue
+            d = step / length
+            best: tuple[float, Stone] | None = None
+            for stone in self.stones:
+                if not stone.on_board or (colors is not None and stone.color not in colors):
+                    continue
+                rel = stone.position - p0
+                along = float(rel @ d)
+                miss2 = float(rel @ rel) - along * along
+                if miss2 > reach * reach:
+                    continue  # passes beside it
+                s = along - math.sqrt(reach * reach - miss2)  # path length until the circles touch
+                if s < 0:
+                    # Already touching at the start of the step: counts if moving into the stone.
+                    if along <= 0 or float(rel @ rel) > reach * reach:
+                        continue
+                    s = 0.0
+                if s <= length and (best is None or s < best[0]):
+                    best = (s, stone)
+            if best is not None:
+                return best[1], p0 + d * best[0], d
+        return None
 
     def stop_distance_m(self, speed_m: float) -> float:
         """How far a stone sliding at `speed_m` travels before friction stops it."""

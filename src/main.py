@@ -52,9 +52,10 @@ def main() -> None:
                 if active_screen is title_screen:
                     match = title_screen.handle_event(event)
                     if match is not None:
-                        mode, stone_count = match
-                        active_screen = MainScreen(ASSETS_DIR, stone_count)
-                        pygame.display.set_caption(f"Hand Tracking Alkkagi - {mode}")
+                        mode, stone_count, difficulty = match
+                        active_screen = MainScreen(ASSETS_DIR, stone_count, mode, difficulty)
+                        caption = f"{mode} ({difficulty})" if difficulty else mode
+                        pygame.display.set_caption(f"Hand Tracking Alkkagi - {caption}")
                 elif isinstance(active_screen, MainScreen):
                     active_screen.handle_event(event)
 

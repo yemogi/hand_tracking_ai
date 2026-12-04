@@ -34,16 +34,53 @@ HAND_CONNECTIONS = [(c.start, c.end) for c in vision.HandLandmarksConnections.HA
 
 # Flick tuning. Distances are in "hand sizes" (wrist to middle-finger knuckle length),
 # so they work the same whether the hand is near or far from the camera.
-CHARGE_DISTANCE = 0.45  # fingertip within this distance of the thumb tip counts as held
+CHARGE_DISTANCE = 0.45  # fingertip within this distance of the thumb tip (in the image) counts as held
+# The middle finger is longer and the thumb presses on its nail from further back, so its tip sits
+# further from the thumb tip (and is more often hidden behind it): it gets a looser limit.
+FINGER_CHARGE_SCALE = {"index": 1.0, "middle": 1.25}
+# The image distance alone is fooled when the tips only overlap on screen but are far apart in depth,
+# so a charge only starts if the tips are also this close in 3D (MediaPipe world landmarks, same
+# hand-size units). It is loose on purpose: in a flick pose the thumb presses on the fingernail, so the
+# two tip landmarks stay 3-5 cm apart, and the 3D depth is noisy. Once held, only the image distance
+# is used, so 3D noise can't break a charge.
+CHARGE_DISTANCE_3D = 0.6
+PALM_WIDTH_RATIO = 0.75  # index-to-pinky knuckle width / wrist-to-middle-knuckle length of a real hand
 CHARGE_TIME = 0.12  # seconds the tips must be held together before a release counts as a flick
-RELEASE_DISTANCE = 0.9  # tips further apart than this count as released
-RELEASE_WINDOW = 0.25  # seconds allowed between the last held frame and the released frame
+# Released once the tips are this far apart, in the image or in 3D, whichever is larger: a fully
+# opened finger only ends up 0.6-0.9 hand sizes from the thumb tip, and less on screen when it snaps
+# toward the camera.
+RELEASE_DISTANCE = 0.65
+RELEASE_WINDOW = 0.3  # seconds allowed between the last held frame and the released frame
 # Flick speed is the flicking tip's peak speed relative to the palm, in real-world m/s
 # (from MediaPipe's metric world landmarks, so it doesn't depend on camera distance).
-MIN_FLICK_SPEED = 0.3  # m/s; slower releases are ignored
-MAX_FLICK_SPEED = 3.0  # m/s; shown as full power
+# The camera (30-60 fps) only catches a flick in one or two frames, so the measured speed is far
+# below the real fingertip speed and squeezed into a narrow range. Power is read on that measured scale.
+# Tune ZERO_POWER_SPEED and FULL_POWER_SPEED from the speeds the status panel lists after each flick:
+#   ZERO_POWER_SPEED ~ what your gentlest flick measures, FULL_POWER_SPEED ~ what your hardest measures.
+MIN_FLICK_SPEED = 0.25  # m/s measured; slower releases are not flicks at all
+ZERO_POWER_SPEED = 0.5  # m/s measured; this slow or slower is the weakest hit
+FULL_POWER_SPEED = 1.4  # m/s measured; this fast or faster is full power
+POWER_CURVE = 1.0  # > 1 keeps soft flicks softer, < 1 makes medium flicks stronger
+THUMB_FLICK_RATIO = 1.5  # the thumb must move this many times faster than the finger to count as a thumb flick
 PALM_LENGTH_M = 0.095  # wrist to middle knuckle; converts pixels to meters when world landmarks are missing
 FLICK_COOLDOWN = 0.4  # seconds before the same hand can flick again
+# Direction is read from the start of the snap, when the fingertip actually strikes the stone,
+# not from the end of the release when the finger has already curled up or swung sideways.
+DIRECTION_DISTANCE = 0.35  # hand sizes the tip must move (relative to the palm) to read its direction
+HELD_SMOOTHING = 3  # held frames averaged for the start position, to cancel landmark jitter
+# Moving the whole hand fast while charged must not count as a flick: motion blur and tracking
+# noise can pull the tips apart. A flick is the finger moving, not the hand.
+# Moving the palm faster than MAX_PALM_SPEED cancels the charge (it has to be held still again for
+# CHARGE_TIME), and a release only counts if the palm stayed slow for PALM_LOOKBACK before it.
+# Shaking the hand back and forth briefly stops the palm at each turn while the fingers keep swinging,
+# so looking only at the moment of release is not enough.
+MAX_PALM_SPEED = 1.0  # m/s
+PALM_SPEED_RATIO = 0.7  # the palm must also move slower than this fraction of the flicking tip
+PALM_LOOKBACK = 0.15  # seconds before the last held frame that also count toward the palm speed
+PALM_SPEED_SPAN = 0.07  # seconds; palm speed is measured over at least this long so landmark jitter
+                        # between two close frames doesn't read as fast movement
+MAX_FRAME_GAP = 0.12  # seconds; a longer tracking dropout (common during fast moves) cancels the charge
+REJECTION_SHOW_TIME = 2.0  # seconds a rejected-flick reason stays available for the status panel
 
 # Active hand lock: only one hand plays at a time.
 LOST_TIMEOUT = 1.0  # seconds the active hand may go unseen before another hand can take over
@@ -67,8 +104,39 @@ class Hand:
         return max(float(np.linalg.norm(self.points[MIDDLE_MCP] - self.points[WRIST])), 1.0)
 
     def thumb_distance(self, tip: int) -> float:
-        """Distance between a fingertip and the thumb tip, in hand sizes."""
+        """Distance between a fingertip and the thumb tip in the image, in hand sizes."""
         return float(np.linalg.norm(self.points[tip] - self.points[THUMB_TIP])) / self.scale
+
+    def thumb_distance_3d(self, tip: int) -> float | None:
+        """Distance between a fingertip and the thumb tip in 3D, in hand sizes (None without world landmarks)."""
+        if self.world is None:
+            return None
+        size = max(float(np.linalg.norm(self.world[MIDDLE_MCP] - self.world[WRIST])), 1e-4)
+        return float(np.linalg.norm(self.world[tip] - self.world[THUMB_TIP])) / size
+
+    def separation(self, tip: int) -> float:
+        """How far a fingertip is from the thumb tip, in hand sizes: the larger of the image and 3D
+        distances, so movement toward the camera counts too."""
+        depth_aware = self.thumb_distance_3d(tip)
+        flat = self.thumb_distance(tip)
+        return flat if depth_aware is None else max(flat, depth_aware)
+
+    def touching(self, tip: int, already_held: bool = False) -> bool:
+        """True when a fingertip is pressed against the thumb tip."""
+        scale = FINGER_CHARGE_SCALE["middle" if tip == MIDDLE_TIP else "index"]
+        if self.thumb_distance(tip) > CHARGE_DISTANCE * scale:
+            return False
+        if already_held:
+            return True
+        depth_aware = self.thumb_distance_3d(tip)
+        return depth_aware is None or depth_aware <= CHARGE_DISTANCE_3D * scale
+
+    @property
+    def size_px(self) -> float:
+        """Hand size (wrist to middle knuckle) in pixels, robust to the hand tilting toward the camera:
+        the palm's length and width foreshorten in different directions, so take the larger estimate."""
+        width = float(np.linalg.norm(self.points[5] - self.points[17])) / PALM_WIDTH_RATIO
+        return max(self.scale, width)
 
     def motion_from(self, earlier: "Hand", landmark: int) -> np.ndarray:
         """How far a landmark moved since `earlier` in image pixels, ignoring whole-hand movement."""
@@ -77,11 +145,11 @@ class Hand:
         return now - before
 
     def metric_motion_from(self, earlier: "Hand", landmark: int) -> float:
-        """How far a landmark moved since `earlier` across the camera plane, in meters,
-        ignoring whole-hand movement."""
+        """How far a landmark moved since `earlier` in meters, ignoring whole-hand movement.
+        Uses all three axes: a flick often snaps toward or away from the camera."""
         if self.world is not None and earlier.world is not None:
-            now = self.world[landmark, :2] - palm_center(self.world[:, :2])
-            before = earlier.world[landmark, :2] - palm_center(earlier.world[:, :2])
+            now = self.world[landmark] - palm_center(self.world)
+            before = earlier.world[landmark] - palm_center(earlier.world)
             return float(np.linalg.norm(now - before))
         pixels = float(np.linalg.norm(self.motion_from(earlier, landmark)))
         return pixels * PALM_LENGTH_M / earlier.scale
@@ -94,11 +162,14 @@ class Flick:
     origin: np.ndarray  # flicking tip position (frame pixels) right before the release
     direction: np.ndarray  # unit vector in frame pixel space
     speed: float  # peak speed of the flicking tip relative to the palm, m/s
-    power: float  # 0.0 - 1.0, speed scaled between MIN_FLICK_SPEED and MAX_FLICK_SPEED (for display)
+    power: float  # 0.0 - 1.0 from the measured speed (MIN_FLICK_SPEED to FULL_POWER_SPEED); drives the hit
     frame_size: tuple[int, int]
     timestamp: float
     held_hand: Hand  # the hand on the last frame the tips were held together
     tip: int  # landmark index of the flicking tip
+    pair: int  # landmark index of the fingertip that was held against the thumb
+    held_hands: list[Hand] = field(default_factory=list)  # last few held frames, oldest first
+    release_hands: list[Hand] = field(default_factory=list)  # frames after the last held one, through the release
 
 
 @dataclass
@@ -108,6 +179,7 @@ class _PairState:
     held_since: float | None = None  # when the tips started touching
     # Frames from the last held one through the release, as (time, hand).
     trail: list[tuple[float, Hand]] = field(default_factory=list)
+    held: list[Hand] = field(default_factory=list)  # the last HELD_SMOOTHING held frames
 
     @property
     def last_held_time(self) -> float:
@@ -116,6 +188,43 @@ class _PairState:
     @property
     def charged(self) -> bool:
         return self.held_since is not None and self.last_held_time - self.held_since >= CHARGE_TIME
+
+
+def _relative(hand: Hand, landmark: int) -> np.ndarray:
+    return hand.points[landmark] - palm_center(hand.points)
+
+
+def _strike_direction(held: list[Hand], trail: list[tuple[float, Hand]], landmark: int) -> np.ndarray:
+    """Palm-relative movement of a tip at the start of the snap (image pixels).
+
+    Starts from the held position averaged over the last few held frames, and ends at the first
+    frame the tip has moved DIRECTION_DISTANCE hand sizes (or the release frame if it never did).
+    """
+    start = np.mean([_relative(h, landmark) for h in held], axis=0)
+    scale = held[-1].scale
+    movement = np.zeros(2)
+    for _, hand in trail[1:]:
+        movement = _relative(hand, landmark) - start
+        if np.linalg.norm(movement) >= DIRECTION_DISTANCE * scale:
+            break
+    return movement
+
+
+def _palm_speed(history: list[tuple[float, np.ndarray, float]], since: float) -> float:
+    """Fastest speed (m/s) of the palm center over spans of PALM_SPEED_SPAN ending after `since`.
+    `history` holds (time, palm center in pixels, hand size in pixels)."""
+    peak = 0.0
+    start = 0
+    for end in range(1, len(history)):
+        t1, p1, s1 = history[end]
+        while start + 1 < end and t1 - history[start + 1][0] >= PALM_SPEED_SPAN:
+            start += 1
+        t0, p0, s0 = history[start]
+        if t1 < since:
+            continue
+        meters = float(np.linalg.norm(p1 - p0)) * PALM_LENGTH_M / ((s0 + s1) / 2)
+        peak = max(peak, meters / max(t1 - t0, 1e-3))
+    return peak
 
 
 def _peak_speed(trail: list[tuple[float, Hand]], landmark: int) -> float:
@@ -134,25 +243,56 @@ class FlickDetector:
         default_factory=lambda: {name: _PairState() for name in FLICK_FINGERS}
     )
     cooldown_until: float = 0.0
+    # Recent palm positions as (time, palm center px, hand size px), to tell flicks from hand moves.
+    palm_history: list[tuple[float, np.ndarray, float]] = field(default_factory=list)
+    rejection: tuple[float, str] | None = None  # (time, reason) of the last charged release that didn't count
 
     def is_charged(self) -> bool:
         return any(state.charged for state in self.pairs.values())
 
+    def _reject(self, now: float, reason: str) -> None:
+        self.rejection = (now, reason)
+
+    def _cancel_charges(self, now: float, reason: str) -> None:
+        for state in self.pairs.values():
+            if state.charged:
+                self._reject(now, reason)
+            state.held_since = None
+
     def update(self, hand: Hand, now: float) -> Flick | None:
         candidates: list[Flick] = []
+        if self.palm_history and now - self.palm_history[-1][0] > MAX_FRAME_GAP:
+            # The hand was lost for a while (fast moves blur it out): nothing seen can be trusted.
+            self.palm_history = []
+            self._cancel_charges(now, "hand tracking lost")
+        self.palm_history.append((now, palm_center(hand.points), hand.size_px))
+        keep_after = now - RELEASE_WINDOW - PALM_LOOKBACK - 0.1
+        self.palm_history = [entry for entry in self.palm_history if entry[0] >= keep_after]
+        hand_moving = _palm_speed(self.palm_history, now) > MAX_PALM_SPEED
         for name, tip in FLICK_FINGERS.items():
             state = self.pairs[name]
-            distance = hand.thumb_distance(tip)
+            distance = hand.separation(tip)
 
-            if distance <= CHARGE_DISTANCE:
-                if state.held_since is None:
-                    state.held_since = now
+            if hand.touching(tip, already_held=state.held_since is not None):
+                if hand_moving and state.charged:
+                    self._reject(now, f"{name}: charge reset - hold the hand still")
+                if state.held_since is None or hand_moving:
+                    state.held_since = now  # (re)start charging; moving the hand restarts it
+                    state.held = []
                 state.trail = [(now, hand)]
+                state.held = (state.held + [hand])[-HELD_SMOOTHING:]
                 continue
 
             if state.held_since is None:
                 continue
+            if hand_moving:
+                if state.charged:
+                    self._reject(now, f"{name}: hand was moving")
+                state.held_since = None
+                continue
             if now - state.last_held_time > RELEASE_WINDOW:
+                if state.charged:
+                    self._reject(now, f"{name}: opened too slowly")
                 state.held_since = None  # opened too slowly: not a flick
                 continue
             state.trail.append((now, hand))
@@ -162,23 +302,32 @@ class FlickDetector:
             was_charged = state.charged
             trail = state.trail
             state.held_since = None
-            if not was_charged or now < self.cooldown_until:
+            if not was_charged:
+                continue
+            if now < self.cooldown_until:
+                self._reject(now, f"{name}: too soon after the last flick")
                 continue
             held = trail[0][1]
 
-            # Which digit snapped away: the finger (forward flick) or the thumb (thumb flick)?
-            finger_motion = hand.motion_from(held, tip)
-            thumb_motion = hand.motion_from(held, THUMB_TIP)
-            if np.linalg.norm(thumb_motion) > np.linalg.norm(finger_motion):
-                digit, digit_tip, movement = "thumb", THUMB_TIP, thumb_motion
+            # Which digit snapped away: the finger (forward flick) or the thumb (thumb flick)? The thumb
+            # also springs back when a finger snaps off it, so it has to be clearly faster to count.
+            if _peak_speed(trail, THUMB_TIP) > THUMB_FLICK_RATIO * _peak_speed(trail, tip):
+                digit, digit_tip = "thumb", THUMB_TIP
             else:
-                digit, digit_tip, movement = name, tip, finger_motion
+                digit, digit_tip = name, tip
+            movement = _strike_direction(state.held, trail, digit_tip)
 
             length = float(np.linalg.norm(movement))
             speed = _peak_speed(trail, digit_tip)
             if length < 1.0 or speed < MIN_FLICK_SPEED:
+                self._reject(now, f"{name}: too weak ({speed:.2f} m/s)")
                 continue
-            power = min((speed - MIN_FLICK_SPEED) / (MAX_FLICK_SPEED - MIN_FLICK_SPEED), 1.0)
+            palm_speed = _palm_speed(self.palm_history, state.last_held_time - PALM_LOOKBACK)
+            if palm_speed > MAX_PALM_SPEED or palm_speed > PALM_SPEED_RATIO * speed:
+                self._reject(now, f"{name}: hand was moving ({palm_speed:.2f} m/s)")
+                continue
+            power = float(np.clip((speed - ZERO_POWER_SPEED) / (FULL_POWER_SPEED - ZERO_POWER_SPEED), 0.0, 1.0))
+            power = power**POWER_CURVE
             candidates.append(
                 Flick(
                     handedness=hand.handedness,
@@ -191,6 +340,9 @@ class FlickDetector:
                     timestamp=now,
                     held_hand=held,
                     tip=digit_tip,
+                    pair=tip,
+                    held_hands=list(state.held),
+                    release_hands=[h for _, h in trail[1:]],
                 )
             )
 
@@ -290,6 +442,8 @@ class HandTracker:
         self._ignored: list[Hand] = []  # every other visible hand
         self._flicks: list[Flick] = []
         self._lock = threading.Lock()
+        self.fps = 0.0  # hand-tracking frames processed per second (smoothed)
+        self.recent_speeds: list[float] = []  # measured speeds of the last few flicks, for tuning power
         self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -302,6 +456,9 @@ class HandTracker:
                 if frame is None or timestamp <= last_timestamp:
                     time.sleep(0.003)
                     continue
+                if last_timestamp:
+                    rate = 1.0 / max(timestamp - last_timestamp, 1e-3)
+                    self.fps = rate if not self.fps else self.fps * 0.9 + rate * 0.1
                 last_timestamp = timestamp
                 hands = self._detect(frame, timestamp)
                 with self._lock:
@@ -320,6 +477,7 @@ class HandTracker:
                     self._ignored = [h for i, h in enumerate(hands) if i != index]
                     if flick is not None:
                         self._flicks.append(flick)
+                        self.recent_speeds = (self.recent_speeds + [flick.speed])[-6:]
         finally:
             self._landmarker.close()
 
@@ -361,6 +519,13 @@ class HandTracker:
 
     def is_charged(self) -> bool:
         return self._active.detector.is_charged()
+
+    def last_rejection(self, now: float) -> str | None:
+        """Why the last charged release didn't count as a flick, if it happened recently."""
+        rejection = self._active.detector.rejection
+        if rejection is None or now - rejection[0] > REJECTION_SHOW_TIME:
+            return None
+        return rejection[1]
 
     def close(self) -> None:
         self._running = False
