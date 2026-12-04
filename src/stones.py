@@ -112,6 +112,18 @@ class StoneBoard:
                     self.space.remove(stone.body, stone.shape)
         self.stones = []
 
+    def rotate_left(self) -> None:
+        """Turns the board a quarter turn counterclockwise (as seen on screen), stones and all."""
+        width, height = self.size
+        for stone in self.stones:
+            x, y = stone.body.position
+            vx, vy = stone.body.velocity
+            stone.body.position = type(stone.body.position)(y, width - x)
+            stone.body.velocity = type(stone.body.velocity)(vy, -vx)
+            if self.space is not None and stone.on_board:
+                self.space.reindex_shapes_for_body(stone.body)
+        self.size = (height, width)
+
     @property
     def moving(self) -> bool:
         return any(s.on_board and any(s.body.velocity) for s in self.stones)

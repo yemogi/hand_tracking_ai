@@ -31,6 +31,7 @@ INDEX_TIP = 8
 MIDDLE_MCP = 9
 FLICK_FINGERS = {"index": INDEX_TIP}  # fingers paired with the thumb
 PALM_CENTER = (0, 5, 9, 13, 17)
+PLAYER_HAND = {"Left": "Right", "Right": "Left"}  # MediaPipe's label -> the player's actual hand
 HAND_CONNECTIONS = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
 
 # Flick tuning. Distances are in "hand sizes" (wrist to middle-finger knuckle length),
@@ -79,6 +80,18 @@ PALM_SPEED_SPAN = 0.07  # seconds; palm speed is measured over at least this lon
                         # between two close frames doesn't read as fast movement
 MAX_FRAME_GAP = 0.12  # seconds; a longer tracking dropout (common during fast moves) cancels the charge
 REJECTION_SHOW_TIME = 2.0  # seconds a rejected-flick reason stays available for the status panel
+
+# Slap: the open right hand swings fast toward the player's left, like slapping someone's cheek.
+# It rotates the board. The camera image is mirrored, so the player's left is smaller x.
+SLAP_HAND = "Right"
+SLAP_DISTANCE = 1.2  # hand sizes the palm must travel sideways ...
+SLAP_TIME = 0.45  # ... within this many seconds
+SLAP_STRAIGHTNESS = 1.5  # vertical travel may be at most this fraction of the sideways travel (about 56 degrees)
+SLAP_OPEN_FINGERS = 2  # of index/middle/ring/pinky, at least this many must be stretched out
+# Motion blur garbles the fingers mid-swing, so the hand only has to look open on one frame of it.
+SLAP_COOLDOWN = 1.2  # seconds before another slap counts
+SLAP_PROGRESS_TIME = 2.0  # seconds the longest recent swing stays on the status panel
+FINGER_JOINTS = ((6, 8), (10, 12), (14, 16), (18, 20))  # (PIP, tip) of the four fingers
 
 # Active hand lock: only one hand plays at a time.
 LOST_TIMEOUT = 1.0  # seconds the active hand may go unseen before another hand can take over
@@ -349,6 +362,62 @@ class FlickDetector:
         return max(candidates, key=lambda flick: flick.speed)
 
 
+def is_open(hand: Hand) -> bool:
+    """True when the fingers are stretched out (each tip farther from the wrist than its middle joint)."""
+    wrist = hand.points[WRIST]
+    stretched = sum(
+        np.linalg.norm(hand.points[tip] - wrist) > np.linalg.norm(hand.points[pip] - wrist)
+        for pip, tip in FINGER_JOINTS
+    )
+    return stretched >= SLAP_OPEN_FINGERS
+
+
+@dataclass
+class Slap:
+    timestamp: float
+    speed: float  # average palm speed over the swing, m/s
+
+
+@dataclass
+class SlapDetector:
+    """Spots a slap: the open hand sweeping SLAP_DISTANCE toward the player's left within SLAP_TIME."""
+
+    # Recent frames as (time, palm center px, hand size px, open hand).
+    history: list[tuple[float, np.ndarray, float, bool]] = field(default_factory=list)
+    cooldown_until: float = 0.0
+    # (time, hand sizes) of the longest leftward swing lately, so the player can see how close they got.
+    progress: tuple[float, float] | None = None
+
+    @property
+    def last_position(self) -> np.ndarray | None:
+        return self.history[-1][1] if self.history else None
+
+    def update(self, hand: Hand, now: float) -> Slap | None:
+        # Tracking often drops frames during a fast swing; the window is kept by time, not frame
+        # count, so the swing still counts from whatever frames were seen.
+        self.history.append((now, palm_center(hand.points), hand.size_px, is_open(hand)))
+        self.history = [entry for entry in self.history if now - entry[0] <= SLAP_TIME]
+        if now < self.cooldown_until:
+            return None
+
+        _, end, end_size, _ = self.history[-1]
+        for index, (start_time, start, start_size, _) in enumerate(self.history[:-1]):
+            size = min(start_size, end_size)  # a blurred frame can make the hand look bigger
+            dx, dy = end - start
+            if -dx <= 0 or abs(dy) > SLAP_STRAIGHTNESS * -dx:
+                continue
+            travel = -dx / size
+            if self.progress is None or now - self.progress[0] > SLAP_PROGRESS_TIME or travel > self.progress[1]:
+                self.progress = (now, travel)
+            if travel < SLAP_DISTANCE or not any(entry[3] for entry in self.history[index:]):
+                continue
+            self.history = []
+            self.cooldown_until = now + SLAP_COOLDOWN
+            meters = -dx * PALM_LENGTH_M / size
+            return Slap(now, meters / max(now - start_time, 1e-3))
+        return None
+
+
 class ActiveHand:
     """Picks the one hand that plays and follows it, ignoring every other hand.
 
@@ -437,6 +506,10 @@ class HandTracker:
         self._hands: list[Hand] = []  # the active hand, if visible
         self._ignored: list[Hand] = []  # every other visible hand
         self._flicks: list[Flick] = []
+        self._slaps: list[Slap] = []
+        # Slaps are watched on every right hand in view, not just the active one: a slap moves the hand
+        # too far between frames for the active-hand lock (MAX_JUMP) to keep following it.
+        self._slap_detector = SlapDetector()
         self._lock = threading.Lock()
         self.fps = 0.0  # hand-tracking frames processed per second (smoothed)
         self.recent_speeds: list[float] = []  # measured speeds of the last few flicks, for tuning power
@@ -464,18 +537,41 @@ class HandTracker:
                 index = self._active.select(hands, timestamp)
                 active = []
                 flick = None
+                slap = None
                 if index is not None:
                     hand = replace(hands[index], handedness=self._active.handedness)
                     active = [hand]
                     flick = self._active.detector.update(hand, timestamp)
+                slap_hand = self._slap_hand(hands)
+                if slap_hand is not None:
+                    slap = self._slap_detector.update(slap_hand, timestamp)
                 with self._lock:
                     self._hands = active
                     self._ignored = [h for i, h in enumerate(hands) if i != index]
                     if flick is not None:
                         self._flicks.append(flick)
                         self.recent_speeds = (self.recent_speeds + [flick.speed])[-6:]
+                    if slap is not None:
+                        self._slaps.append(slap)
         finally:
             self._landmarker.close()
+
+    def _slap_hand(self, hands: list[Hand]) -> Hand | None:
+        """The right hand to watch for a slap: the one closest to where it was last seen."""
+        right = [hand for hand in hands if hand.handedness == SLAP_HAND]
+        if not right:
+            return None
+        last = self._slap_detector.last_position
+        if last is None:
+            return max(right, key=lambda hand: hand.scale)
+        return min(right, key=lambda hand: float(np.linalg.norm(palm_center(hand.points) - last)))
+
+    def slap_progress(self, now: float) -> float | None:
+        """Longest recent leftward swing of the right hand, in hand sizes (SLAP_DISTANCE triggers)."""
+        progress = self._slap_detector.progress
+        if progress is None or now - progress[0] > SLAP_PROGRESS_TIME:
+            return None
+        return progress[1]
 
     def _detect(self, frame: np.ndarray, timestamp: float) -> list[Hand]:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -489,7 +585,10 @@ class HandTracker:
             points = np.array([(lm.x * width, lm.y * height) for lm in landmarks], dtype=np.float32)
             depth = np.array([lm.z for lm in landmarks], dtype=np.float32)
             world_points = np.array([(lm.x, lm.y, lm.z) for lm in world], dtype=np.float32)
-            hands.append(Hand(handedness[0].category_name, points, (width, height), depth, world_points))
+            # MediaPipe labels hands as if the image were unmirrored, so on our mirrored frames its
+            # "Left" is the player's right hand. Swap it to the player's point of view.
+            label = PLAYER_HAND.get(handedness[0].category_name, handedness[0].category_name)
+            hands.append(Hand(label, points, (width, height), depth, world_points))
         return hands
 
     def hands(self) -> list[Hand]:
@@ -512,6 +611,12 @@ class HandTracker:
         with self._lock:
             flicks, self._flicks = self._flicks, []
             return flicks
+
+    def pop_slaps(self) -> list[Slap]:
+        """Returns slaps (board rotation gestures) detected since the last call."""
+        with self._lock:
+            slaps, self._slaps = self._slaps, []
+            return slaps
 
     def is_charged(self) -> bool:
         return self._active.detector.is_charged()
