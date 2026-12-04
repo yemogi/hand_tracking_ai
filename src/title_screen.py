@@ -14,6 +14,8 @@ START_BUTTON_AREA = pygame.Rect(612, 615, 449, 133)
 BUTTON_LABEL_AREA = pygame.Rect(692, 641, 288, 84)
 MATCH_MODES = ("1인 대전", "2인 대전", "2인 대전(네트워크)")
 STONE_COUNTS = tuple(range(7, 13))
+DIFFICULTY_MODE = "1인 대전"  # the only mode played against the computer
+DIFFICULTIES = ("하", "중", "상")
 CONFIRM_KEYS = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
 LABEL_COLOR = (251, 250, 249)
 LABEL_OUTLINE_COLOR = (34, 18, 12)
@@ -158,6 +160,7 @@ class TitleScreen:
         self.title, self.title_on_hover = make_title_overlays(title_art, self.button_rect)
         self.choosing_mode = False
         self.selected_mode: str | None = None
+        self.selected_count: int | None = None  # set while choosing the difficulty
         self.focused_button = 0
         font = pygame.font.SysFont("malgungothic,notosanscjkkr,applegothic", 38, bold=True)
         self.mode_labels = [make_mode_label(font, mode) for mode in MATCH_MODES]
@@ -174,6 +177,11 @@ class TitleScreen:
             for y_offset in (-12, 80, 172)
             for x_offset in (-152, 152)
         ]
+
+        # Same buttons as the stone count, one per row of that grid.
+        self.difficulty_heading = make_mode_label(font, "난이도 선택")
+        self.difficulty_labels = [make_mode_label(font, level) for level in DIFFICULTIES]
+        self.difficulty_buttons = [count_button.move(0, y_offset) for y_offset in (-12, 80, 172)]
         self.started_at = pygame.time.get_ticks()
 
     def controls_visible(self) -> bool:
@@ -190,18 +198,31 @@ class TitleScreen:
             and self.button_rect.collidepoint(event.pos)
         )
 
-    def handle_event(self, event: pygame.event.Event) -> tuple[str, int] | None:
+    def _menu(self) -> tuple[list[pygame.Rect], list[pygame.Surface], pygame.Surface | None]:
+        """Buttons, labels and heading of the current menu step."""
+        if self.selected_mode is None:
+            return self.mode_buttons, self.mode_labels, None
+        if self.selected_count is None:
+            return self.count_buttons, self.count_labels, self.count_heading
+        return self.difficulty_buttons, self.difficulty_labels, self.difficulty_heading
+
+    def handle_event(self, event: pygame.event.Event) -> tuple[str, int, str | None] | None:
+        """Returns (mode, stone count, difficulty or None) once the last menu step is chosen."""
         if not self.choosing_mode:
             if self.start_requested(event):
                 self.choosing_mode = True
                 self.focused_button = 0
             return None
 
-        buttons = self.mode_buttons if self.selected_mode is None else self.count_buttons
+        buttons = self._menu()[0]
+        choosing_difficulty = self.selected_count is not None
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 if self.selected_mode is None:
                     self.choosing_mode = False
+                elif choosing_difficulty:
+                    self.focused_button = STONE_COUNTS.index(self.selected_count)
+                    self.selected_count = None
                 else:
                     self.focused_button = MATCH_MODES.index(self.selected_mode)
                     self.selected_mode = None
@@ -210,7 +231,9 @@ class TitleScreen:
                 step = -1 if event.key == pygame.K_LEFT else 1
                 self.focused_button = (self.focused_button + step) % len(buttons)
             elif self.selected_mode is not None and event.key in (pygame.K_UP, pygame.K_DOWN):
-                step = -2 if event.key == pygame.K_UP else 2
+                # The count grid has two columns; the difficulty buttons are a single column.
+                step = 1 if choosing_difficulty else 2
+                step = -step if event.key == pygame.K_UP else step
                 self.focused_button = (self.focused_button + step) % len(buttons)
             if event.key not in CONFIRM_KEYS:
                 return None
@@ -228,7 +251,14 @@ class TitleScreen:
             self.selected_mode = MATCH_MODES[self.focused_button]
             self.focused_button = 0
             return None
-        return self.selected_mode, STONE_COUNTS[self.focused_button]
+        if choosing_difficulty:
+            return self.selected_mode, self.selected_count, DIFFICULTIES[self.focused_button]
+        count = STONE_COUNTS[self.focused_button]
+        if self.selected_mode == DIFFICULTY_MODE:
+            self.selected_count = count
+            self.focused_button = DIFFICULTIES.index("중")
+            return None
+        return self.selected_mode, count, None
 
     def draw(self, screen: pygame.Surface) -> None:
         screen.blit(self.background, (0, 0))
@@ -246,14 +276,10 @@ class TitleScreen:
         if self.choosing_mode:
             area = self.button_rect.inflate(8, 8)
             screen.blit(self.background, area, area)
-            if self.selected_mode is None:
-                buttons, labels = self.mode_buttons, self.mode_labels
-            else:
-                buttons, labels = self.count_buttons, self.count_labels
-                heading_rect = self.count_heading.get_rect(
-                    midbottom=(self.button_rect.centerx, buttons[0].top - 14)
-                )
-                screen.blit(self.count_heading, heading_rect)
+            buttons, labels, heading = self._menu()
+            if heading is not None:
+                heading_rect = heading.get_rect(midbottom=(self.button_rect.centerx, buttons[0].top - 14))
+                screen.blit(heading, heading_rect)
             for index, (rect, label) in enumerate(zip(buttons, labels)):
                 hovered = rect.collidepoint(mouse_position)
                 focused = self.selected_mode is not None and index == self.focused_button

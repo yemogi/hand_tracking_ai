@@ -5,9 +5,10 @@ import cv2
 import numpy as np
 import pygame
 
-from hand_render import fixed_size_pose, render_cartoon_hand
+from hand_render import FINGERS, PoseCleaner, fixed_size_pose, render_cartoon_hand
 from hand_tracking import HAND_CONNECTIONS, THUMB_TIP, FLICK_FINGERS, Flick, Hand, HandTracker
-from stones import FALL_TIME, Hit, StoneBoard
+from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot
+from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
 from webcam import Webcam
 
 
@@ -80,11 +81,18 @@ FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
 FLICK_ARROW_MAX = 380  # arrow length in board pixels at full power
 
-# Making the target stone easy to see.
 HAND_OPACITY = 0.72  # the hand is drawn see-through so stones under it stay visible
-AIM_RADIUS = 2.4  # stone radii from the aim point within which a stone is marked as the target
-                  # (stone radius + fingertip + part of the finger's travel during a flick)
-TARGET_COLOR = (255, 236, 120)
+
+# Single-player match: the player flicks black, the computer answers with white.
+SINGLE_PLAYER_MODE = "1인 대전"
+PLAYER_SIDE = "흑돌"
+CPU_SIDE = "백돌"
+TURN_PAUSE = 0.5  # seconds after every stone stopped before the next turn starts
+CPU_THINK_TIME = 1.0  # minimum seconds the computer "thinks" before aiming
+CPU_AIM_TIME = 0.8  # seconds the computer's aim line shows before it flicks
+CPU_AIM_COLOR = (255, 214, 120)
+TURN_TEXT_COLOR = (249, 229, 199)
+ACTIVE_PANEL_COLOR = (255, 214, 120)
 
 
 def restore_board_grid(board: np.ndarray) -> np.ndarray:
@@ -357,7 +365,12 @@ class WebcamPanel:
 
 
 class MainScreen:
-    def __init__(self, assets_dir: Path, stone_count: int) -> None:
+    def __init__(
+        self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None
+    ) -> None:
+        self.mode = mode
+        self.difficulty = difficulty or DEFAULT_DIFFICULTY
+        self.single_player = mode == SINGLE_PLAYER_MODE
         self.board = load_board(assets_dir)
         table = pygame.image.load(assets_dir / "alkkagi-game-table.png").convert()
         self.background = pygame.transform.smoothscale(table, SCREEN_SIZE)
@@ -372,6 +385,8 @@ class MainScreen:
         self.counter_panel = make_counter_panel()
         font = pygame.font.SysFont(KOREAN_FONTS, 34, bold=True)
         self.labels = {side: font.render(side, True, (249, 229, 199)) for side in STONE_CROPS}
+        self.turn_font = pygame.font.SysFont(KOREAN_FONTS, 40, bold=True)
+        self.result_font = pygame.font.SysFont(KOREAN_FONTS, 96, bold=True)
         self.count_font = pygame.font.Font(None, 80)
 
         self.shadow = pygame.Surface(SCREEN_SIZE, pygame.SRCALPHA)
@@ -387,7 +402,10 @@ class MainScreen:
         self.webcam = Webcam()
         self.tracker = HandTracker(self.webcam, assets_dir / "models" / "hand_landmarker.task")
         self.status_font = pygame.font.Font(None, 28)
-        self.flicks: list[Flick] = []
+        # (start time, power, fingertip path, hit): player flicks and computer shots alike.
+        self.flick_effects: list[tuple[float, float, list[np.ndarray], Hit | None]] = []
+        self.pose_cleaner = PoseCleaner()
+        self.hand_seen = 0.0
         self.last_hit: tuple[Flick, Hit | None] | None = None
         self.hand_image: tuple | None = None  # (hand, charged, rendered image) of the last frame
         self.last_time = time.monotonic()
@@ -399,7 +417,16 @@ class MainScreen:
         self.controls_rect = self.controls_panel.get_rect(midbottom=(panel_center_x, self.board_rect.bottom))
 
     def reset_stones(self) -> None:
-        """Places the starting formation for the chosen number of stones (board pixels)."""
+        """Places the starting formation for the chosen number of stones (board pixels) and gives
+        the first turn to the player."""
+        # Turn state (single player only): "player" -> "settle" -> "cpu_think" -> "cpu_aim" ->
+        # "settle" -> "player" ... until one side has no stones left ("over").
+        self.turn = PLAYER_SIDE
+        self.phase = "player"
+        self.phase_start = time.monotonic()
+        self.planner: CpuPlanner | None = None
+        self.cpu_shot: Shot | None = None
+        self.winner: str | None = None
         self.stones.clear()
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
@@ -416,27 +443,76 @@ class MainScreen:
 
     # --- flicks -> physics ----------------------------------------------------------------------
 
+    def _flick_path(self, flick: Flick) -> list[np.ndarray]:
+        """Where the drawn fingertip went during the flick (board pixels): from its held position
+        (averaged over the last few held frames) through every tracked frame of the release, plus a
+        little follow-through past the last one."""
+        def tip_at(hand) -> np.ndarray:
+            points = hand_on_board(self.pose_cleaner.clean(hand), self.board_rect)
+            return points[flick.tip] - self.board_rect.topleft
+
+        held = flick.held_hands or [flick.held_hand]
+        path = [np.mean([tip_at(h) for h in held], axis=0)]
+        path += [tip_at(h) for h in flick.release_hands]
+        step = path[-1] - path[0]
+        if float(np.linalg.norm(step)) > 1e-6:
+            follow = FOLLOW_THROUGH_M * self.stones.px_per_m
+            path.append(path[-1] + step / float(np.linalg.norm(step)) * follow)
+        return path
+
+    def _tip_radius(self, finger: str) -> float:
+        """Radius of the drawn fingertip in board pixels."""
+        return FINGERS[finger][1][-1] * HAND_SIZE
+
     def _apply_flicks(self, flicks: list[Flick]) -> None:
+        if self.single_player and self.phase != "player":
+            return  # not the player's turn: the hand is still drawn but can't hit anything
         for flick in flicks:
-            # The fingertip is where the drawn (fixed-size) hand had it right before the release.
-            origin = hand_on_board(flick.held_hand, self.board_rect)[flick.tip] - self.board_rect.topleft
-            hit = self.stones.flick(origin, flick.direction, flick.speed, flick.finger)
+            path = self._flick_path(flick)
+            colors = (PLAYER_SIDE,) if self.single_player else None
+            hit = self.stones.flick(path, self._tip_radius(flick.finger), flick.power, flick.finger, colors)
             self.last_hit = (flick, hit)
+            self.flick_effects.append((flick.timestamp, flick.power, path, hit))
+            if self.single_player and hit is not None:
+                # A miss doesn't use up the turn; a hit ends it once the stones stop.
+                self._set_phase("settle")
+                break
 
-    def _aim_point(self, points: np.ndarray) -> np.ndarray:
-        """Where the hand will strike: between the thumb tip and the fingertip held against it."""
-        tips = [points[t] for t in FLICK_FINGERS.values()]
-        held = min(tips, key=lambda p: float(np.linalg.norm(p - points[THUMB_TIP])))
-        return (held + points[THUMB_TIP]) / 2
+    # --- turns (single player) ------------------------------------------------------------------
 
-    def _target_stone(self, aim: np.ndarray):
-        local = aim - self.board_rect.topleft
-        best, best_distance = None, AIM_RADIUS * self.stones.radius
-        for stone in self.stones.stones:
-            distance = float(np.linalg.norm(stone.position - local))
-            if stone.on_board and distance <= best_distance:
-                best, best_distance = stone, distance
-        return best
+    def _set_phase(self, phase: str) -> None:
+        self.phase = phase
+        self.phase_start = time.monotonic()
+
+    def _update_turn(self, now: float) -> None:
+        elapsed = now - self.phase_start
+        if self.phase == "settle":
+            if not self.stones.settled:
+                self.phase_start = now  # wait TURN_PAUSE after the last stone stops
+            elif elapsed >= TURN_PAUSE:
+                self._end_turn()
+        elif self.phase == "cpu_think":
+            if self.planner is None:
+                self.planner = CpuPlanner(self.stones, CPU_SIDE, PLAYER_SIDE, self.difficulty)
+            if self.cpu_shot is None:
+                self.cpu_shot = self.planner.step()
+            if self.cpu_shot is not None and elapsed >= CPU_THINK_TIME:
+                self.planner = None
+                self._set_phase("cpu_aim")
+        elif self.phase == "cpu_aim" and elapsed >= CPU_AIM_TIME:
+            shot, self.cpu_shot = self.cpu_shot, None
+            hit = self.stones.strike(shot.stone, shot.direction, shot.power)
+            self.flick_effects.append((now, shot.power, [], hit))
+            self._set_phase("settle")
+
+    def _end_turn(self) -> None:
+        black, white = self.stones.count(PLAYER_SIDE), self.stones.count(CPU_SIDE)
+        if black == 0 or white == 0:
+            self.winner = None if black == white else (PLAYER_SIDE if black else CPU_SIDE)
+            self._set_phase("over")
+            return
+        self.turn = CPU_SIDE if self.turn == PLAYER_SIDE else PLAYER_SIDE
+        self._set_phase("cpu_think" if self.turn == CPU_SIDE else "player")
 
     # --- drawing --------------------------------------------------------------------------------
 
@@ -462,6 +538,10 @@ class MainScreen:
         for side, x in zip(STONE_CROPS, (247, 1673)):
             panel = self.counter_panel.get_rect(midtop=(x, 619))
             screen.blit(self.counter_panel, panel)
+            if self.single_player and self.phase != "over" and side == self.turn:
+                # The panel surface has 8 px of drop shadow below the frame itself.
+                frame = pygame.Rect(panel.left - 4, panel.top - 4, panel.width + 8, panel.height)
+                pygame.draw.rect(screen, ACTIVE_PANEL_COLOR, frame, width=4, border_radius=21)
             label = self.labels[side]
             screen.blit(label, label.get_rect(center=(x, panel.top + 34)))
             stone = self.stone_images[side]
@@ -477,8 +557,11 @@ class MainScreen:
         hands = self.tracker.hands()
         if not hands:
             self.hand_image = None
+            if now - self.hand_seen > 1.0:
+                self.pose_cleaner.reset()  # the next hand may be someone else's
             return None
-        hand = hands[0]
+        self.hand_seen = now
+        hand = self.pose_cleaner(hands[0], now)
         points = hand_on_board(hand, self.board_rect)
         charged = self.tracker.is_charged()
         cached = self.hand_image
@@ -498,43 +581,80 @@ class MainScreen:
             screen.blit(*rendered)
         return points
 
-    def _draw_target(self, screen: pygame.Surface, points: np.ndarray, now: float) -> None:
-        """Marks the stone the hand is about to hit, drawn over the hand so it's never hidden."""
-        aim = self._aim_point(points)
-        target = self._target_stone(aim)
-        charged = self.tracker.is_charged()
-        if target is not None:
-            center = self.board_rect.topleft + target.position
-            pulse = 0.5 + 0.5 * np.sin(now * (14 if charged else 6))
-            radius = self.stones.radius + 6 + 3 * pulse
-            pygame.draw.circle(screen, (60, 40, 20), center, radius + 2, 5)
-            pygame.draw.circle(screen, TARGET_COLOR, center, radius, 4 if charged else 3)
-        pygame.draw.circle(screen, (60, 40, 20), aim, 7)
-        pygame.draw.circle(screen, TARGET_COLOR if target is not None else (255, 255, 255), aim, 5)
-
     def _draw_flicks(self, screen: pygame.Surface, now: float) -> None:
-        self.flicks = [f for f in self.flicks if now - f.timestamp < FLICK_EFFECT_TIME]
-        if not self.flicks:
+        self.flick_effects = [e for e in self.flick_effects if now - e[0] < FLICK_EFFECT_TIME]
+        if not self.flick_effects:
             return
         # Draw on a board-sized transparent layer so arrows fade out and stay inside the board.
         overlay = pygame.Surface(self.board_rect.size, pygame.SRCALPHA)
-        for flick in self.flicks:
-            alpha = round(255 * (1 - (now - flick.timestamp) / FLICK_EFFECT_TIME))
-            # Start at the drawn fingertip, matching the fixed-size cartoon hand.
-            start = hand_on_board(flick.held_hand, self.board_rect)[flick.tip] - self.board_rect.topleft
-            length = FLICK_ARROW_MIN + flick.power * (FLICK_ARROW_MAX - FLICK_ARROW_MIN)
-            color = (*HAND_COLOR, alpha)
-            draw_arrow(overlay, start, start + flick.direction * length, color, 6)
+        for start, power, path, hit in self.flick_effects:
+            alpha = round(255 * (1 - (now - start) / FLICK_EFFECT_TIME))
+            length = FLICK_ARROW_MIN + power * (FLICK_ARROW_MAX - FLICK_ARROW_MIN)
+            if hit is None:
+                # Missed: show the path the fingertip swept.
+                if len(path) > 1:
+                    pygame.draw.lines(overlay, (*IGNORED_HAND_COLOR, alpha), False, path, 4)
+                continue
+            # Hit: show the direction the stone was actually sent, from where it was struck.
+            push = hit.velocity / max(float(np.linalg.norm(hit.velocity)), 1e-9)
+            draw_arrow(overlay, hit.contact, hit.contact + push * length, (*HAND_COLOR, alpha), 6)
         screen.blit(overlay, self.board_rect)
+
+    def _draw_cpu_aim(self, screen: pygame.Surface, now: float) -> None:
+        """The computer's chosen stone and a dashed aim line growing toward its target."""
+        if self.phase != "cpu_aim" or self.cpu_shot is None:
+            return
+        shot = self.cpu_shot
+        progress = min((now - self.phase_start) / CPU_AIM_TIME, 1.0)
+        center = self.board_rect.topleft + shot.stone.position
+        pygame.draw.circle(screen, CPU_AIM_COLOR, center, STONE_RADIUS + 5, 3)
+        length = (FLICK_ARROW_MIN + shot.power * (FLICK_ARROW_MAX - FLICK_ARROW_MIN)) * progress
+        start = center + shot.direction * (STONE_RADIUS + 8)
+        dash = 14
+        for offset in np.arange(0, length, dash * 2):
+            a = start + shot.direction * offset
+            b = start + shot.direction * min(offset + dash, length)
+            pygame.draw.line(screen, CPU_AIM_COLOR, a, b, 4)
+
+    def _draw_turn(self, screen: pygame.Surface, now: float) -> None:
+        """Whose turn it is, above the board, and the result once the match is over."""
+        if not self.single_player:
+            return
+        if self.phase == "over":
+            dim = pygame.Surface(self.board_rect.size, pygame.SRCALPHA)
+            dim.fill((0, 0, 0, 120))
+            screen.blit(dim, self.board_rect)
+            if self.winner == PLAYER_SIDE:
+                text, color = "승리!", (255, 222, 120)
+            elif self.winner == CPU_SIDE:
+                text, color = "패배...", (200, 200, 220)
+            else:
+                text, color = "무승부", TURN_TEXT_COLOR
+            title = self.result_font.render(text, True, color)
+            screen.blit(title, title.get_rect(center=self.board_rect.center))
+            hint = self.turn_font.render("R: 다시 시작   ESC: 메뉴", True, TURN_TEXT_COLOR)
+            screen.blit(hint, hint.get_rect(midtop=(self.board_rect.centerx, self.board_rect.centery + 70)))
+            message = "게임 종료"
+        elif self.turn == PLAYER_SIDE:
+            message = "내 차례 (흑돌)" if self.phase == "player" else "돌이 멈추길 기다리는 중..."
+        else:
+            dots = "." * (1 + int(now * 3) % 3)
+            thinking = " - 생각 중" + dots if self.phase == "cpu_think" else ""
+            message = f"컴퓨터 차례 (백돌, 난이도 {self.difficulty}){thinking}"
+        text = self.turn_font.render(message, True, TURN_TEXT_COLOR)
+        screen.blit(text, text.get_rect(center=(self.board_rect.centerx, self.board_rect.top // 2)))
 
     def _draw_status(self, screen: pygame.Surface, top: int) -> None:
         """Hand-tracking status under the webcam panel."""
         lines = []
         for hand in self.tracker.hands():
-            distances = "  ".join(f"{n} {hand.thumb_distance(t):.2f}" for n, t in FLICK_FINGERS.items())
+            def dist(t: int) -> str:
+                depth = hand.thumb_distance_3d(t)
+                return f"{hand.thumb_distance(t):.2f}/{depth:.2f}" if depth is not None else f"{hand.thumb_distance(t):.2f}"
+            distances = "  ".join(f"{n} {dist(t)}" for n, t in FLICK_FINGERS.items())
             state = "CHARGED" if self.tracker.is_charged() else "ready"
-            lines.append((f"Playing: {hand.handedness} hand  ({state})", HAND_COLOR))
-            lines.append((f"  thumb dist  {distances}", WEBCAM_TEXT_COLOR))
+            lines.append((f"Playing: {hand.handedness} hand  ({state})  {self.tracker.fps:.0f} fps", HAND_COLOR))
+            lines.append((f"  thumb dist 2D/3D  {distances}", WEBCAM_TEXT_COLOR))
             if near_frame_edge(hand):
                 lines.append(("  Hand at camera edge - move back", CHARGED_COLOR))
         if not lines:
@@ -545,13 +665,19 @@ class MainScreen:
         if self.last_hit is not None:
             flick, hit = self.last_hit
             lines.append(("", WEBCAM_TEXT_COLOR))
-            lines.append((f"Flick! {flick.handedness} {flick.finger}  {flick.speed:.2f} m/s", HAND_COLOR))
+            lines.append((f"Flick! {flick.finger}  {flick.speed:.2f} m/s  power {flick.power:.0%}", HAND_COLOR))
             if hit is None:
-                lines.append(("  missed - no stone at the fingertip", WEBCAM_TEXT_COLOR))
+                lines.append(("  missed - the fingertip touched no stone", WEBCAM_TEXT_COLOR))
             else:
                 speed = float(np.linalg.norm(hit.velocity)) / self.stones.px_per_m
                 slide = self.stones.stop_distance_m(speed) * 100
                 lines.append((f"  hit: {speed:.2f} m/s, slides ~{slide:.0f} cm", WEBCAM_TEXT_COLOR))
+        if self.tracker.recent_speeds:
+            speeds = " ".join(f"{s:.2f}" for s in self.tracker.recent_speeds)
+            lines.append((f"  recent m/s: {speeds}", IGNORED_HAND_COLOR))
+        rejection = self.tracker.last_rejection(time.monotonic())
+        if rejection is not None:
+            lines.append((f"  not a flick: {rejection}", CHARGED_COLOR))
         lines.append(("", WEBCAM_TEXT_COLOR))
         lines.append(("R: reset stones   ESC: menu", IGNORED_HAND_COLOR))
 
@@ -570,18 +696,19 @@ class MainScreen:
         dt, self.last_time = now - self.last_time, now
         flicks = self.tracker.pop_flicks()
         self._apply_flicks(flicks)
-        self.flicks.extend(flicks)
         self.stones.update(dt)
+        if self.single_player:
+            self._update_turn(now)
 
         screen.blit(self.background, (0, 0))
         screen.blit(self.shadow, (0, 0))
         screen.blit(self.board, self.board_rect)
         self._draw_stones(screen)
+        self._draw_cpu_aim(screen, now)
         self._draw_counters(screen)
-        points = self._draw_hand(screen, now)
+        self._draw_turn(screen, now)
+        self._draw_hand(screen, now)
         self._draw_flicks(screen, now)
-        if points is not None:
-            self._draw_target(screen, points, now)
         panel_bottom = self.webcam_panel.draw(screen)
         self._draw_status(screen, panel_bottom + 16)
         screen.blit(self.controls_panel, self.controls_rect)
