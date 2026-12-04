@@ -6,7 +6,10 @@ import numpy as np
 import pygame
 
 from hand_render import FINGERS, PoseCleaner, fixed_size_pose, render_cartoon_hand
-from hand_tracking import HAND_CONNECTIONS, SLAP_DISTANCE, THUMB_TIP, FLICK_FINGERS, Flick, Hand, HandTracker
+from hand_tracking import (
+    FLICK_FINGERS, HAND_CONNECTIONS, INDEX_CHAIN, INDEX_TIP, SLAP_DISTANCE, THUMB_TIP, WRIST, Flick, Hand,
+    HandTracker, is_pointing,
+)
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
@@ -102,6 +105,25 @@ CPU_AIM_TIME = 0.8  # seconds the computer's aim line shows before it flicks
 CPU_AIM_COLOR = (255, 214, 120)
 TURN_TEXT_COLOR = (249, 229, 199)
 ACTIVE_PANEL_COLOR = (255, 214, 120)
+
+# Beginner mode: while the player holds a flick pose, a guide shows which stone the flick would hit
+# and which way that stone would go. Turned on and off with the button at the lower left: pointing
+# (only the index finger out) moves a pointer over the whole screen, and resting it on the button
+# for SELECT_TIME presses it.
+GUIDE_MIN_SNAP = 0.25  # hand sizes the fingertip still has to travel to straighten; less shows no guide
+GUIDE_LENGTH = 300  # px of the dashed line showing where the hit stone goes
+GUIDE_MISS_COLOR = (200, 200, 200)
+# The guide is a geometric guess, so it learns from the player's real flicks: the angle between the
+# guessed and the real fingertip movement is averaged in at this rate, per player and hand.
+GUIDE_LEARN_RATE = 0.3
+GUIDE_MAX_TURN = np.radians(60)  # the most the learned correction may turn the guide
+BEGINNER_NOTE_TIME = 1.6  # seconds the "beginner mode on/off" message stays on the board
+BEGINNER_BUTTON = pygame.Rect(124, 800, 246, 86)  # under the white stone counter
+SELECT_TIME = 0.8  # seconds the pointer must rest on a button to press it
+POINTER_GRACE = 0.15  # seconds the pointing pose may be misread before the pointer disappears
+POINTER_RADIUS = 12  # px
+POINTER_RING_RADIUS = 26  # px; fills up around the pointer while it rests on the button
+BEGINNER_ON_COLOR = (255, 214, 120)
 
 # Board rotation: slapping with the right hand turns the board a quarter turn to the left.
 ROTATE_TIME = 0.7  # seconds the turn takes
@@ -291,6 +313,12 @@ def frame_to_board(points: np.ndarray, frame_size: tuple[int, int], board: pygam
     return (points - (left, top)) * scale + area.topleft
 
 
+def frame_to_screen(point: np.ndarray, frame_size: tuple[int, int]) -> np.ndarray:
+    """Maps a camera-frame position in the play area onto the whole screen (for the pointer)."""
+    left, top, side = play_area(frame_size)
+    return np.clip((point - (left, top)) / side, 0.0, 1.0) * SCREEN_SIZE
+
+
 def knuckles(points: np.ndarray) -> np.ndarray:
     """Where the hand is placed from: the index and middle knuckles. They stay still while a
     finger or the thumb flicks, and sit right next to the point that hits the stone."""
@@ -323,10 +351,26 @@ def draw_hand(
         pygame.draw.circle(screen, tip_color, points[tip], width * 2 + 2)
 
 
-def draw_arrow(
-    screen: pygame.Surface, start: np.ndarray, end: np.ndarray, color: tuple[int, ...], width: int
+def draw_dashed(
+    screen: pygame.Surface, start: np.ndarray, end: np.ndarray, color: tuple[int, ...], width: int, dash: int = 14
 ) -> None:
-    pygame.draw.line(screen, color, start, end, width)
+    direction = end - start
+    length = float(np.linalg.norm(direction))
+    if length < 1:
+        return
+    unit = direction / length
+    for offset in np.arange(0, length, dash * 2):
+        pygame.draw.line(screen, color, start + unit * offset, start + unit * min(offset + dash, length), width)
+
+
+def draw_arrow(
+    screen: pygame.Surface, start: np.ndarray, end: np.ndarray, color: tuple[int, ...], width: int,
+    dashed: bool = False,
+) -> None:
+    if dashed:
+        draw_dashed(screen, start, end, color, width)
+    else:
+        pygame.draw.line(screen, color, start, end, width)
     direction = end - start
     length = float(np.linalg.norm(direction))
     if length < 1:
@@ -337,6 +381,26 @@ def draw_arrow(
     pygame.draw.polygon(
         screen, color, [end, end - unit * head + normal * head * 0.6, end - unit * head - normal * head * 0.6]
     )
+
+
+def rotate(vector: np.ndarray, angle: float) -> np.ndarray:
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([c * vector[0] - s * vector[1], s * vector[0] + c * vector[1]])
+
+
+def snap_motion(points: np.ndarray) -> np.ndarray | None:
+    """Where the index fingertip goes when the curled finger snaps straight (screen pixels): a
+    stretched finger lines up with the back of the hand (wrist to index knuckle) and reaches as far as
+    the finger is long. None when the finger is already (nearly) straight."""
+    knuckle = points[INDEX_CHAIN[0]]
+    along = knuckle - points[WRIST]
+    if float(np.linalg.norm(along)) < 1e-6:
+        return None
+    length = sum(float(np.linalg.norm(points[b] - points[a])) for a, b in zip(INDEX_CHAIN, INDEX_CHAIN[1:]))
+    motion = knuckle + along / float(np.linalg.norm(along)) * length - points[INDEX_TIP]
+    if float(np.linalg.norm(motion)) < GUIDE_MIN_SNAP * HAND_SIZE:
+        return None
+    return motion
 
 
 class WebcamPanel:
@@ -404,9 +468,18 @@ class WebcamPanel:
 
 class MainScreen:
     def __init__(
-        self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None
+        self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None,
+        beginner: bool = False,
     ) -> None:
         self.mode = mode
+        self.beginner = beginner  # show where the flick will send the stone
+        self.beginner_note: float | None = None  # when beginner mode was last switched
+        # Learned guide correction (radians) per (side, hand), from the player's real flicks.
+        self.guide_turn: dict[tuple[str, str], float] = {}
+        self.pointer: np.ndarray | None = None  # screen position the index finger points at
+        self.pointer_seen = 0.0  # last frame the pointing pose was seen
+        self.select_since: float | None = None  # when the pointer came to rest on the button
+        self.select_done = False  # the button was pressed; the pointer has to leave it to press again
         self.difficulty = difficulty or DEFAULT_DIFFICULTY
         self.single_player = mode == SINGLE_PLAYER_MODE
         self.two_player = mode == TWO_PLAYER_MODE
@@ -428,6 +501,9 @@ class MainScreen:
         font = pygame.font.SysFont(KOREAN_FONTS, 34, bold=True)
         self.labels = {side: font.render(side, True, (249, 229, 199)) for side in STONE_CROPS}
         self.turn_font = pygame.font.SysFont(KOREAN_FONTS, 40, bold=True)
+        self.badge_font = pygame.font.SysFont(KOREAN_FONTS, 26, bold=True)
+        self.hint_font = pygame.font.SysFont(KOREAN_FONTS, 17, bold=True)
+        self.note_font = pygame.font.SysFont(KOREAN_FONTS, 52, bold=True)
         self.count_font = pygame.font.Font(None, 80)
 
         self.shadow = make_board_shadow()
@@ -485,6 +561,10 @@ class MainScreen:
         if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
             self.reset_stones()
 
+    def _toggle_beginner(self, now: float) -> None:
+        self.beginner = not self.beginner
+        self.beginner_note = now
+
     # --- flicks -> physics ----------------------------------------------------------------------
 
     def _flick_path(self, flick: Flick) -> list[np.ndarray]:
@@ -513,6 +593,7 @@ class MainScreen:
             return  # not the player's turn: the hand is still drawn but can't hit anything
         for flick in flicks:
             path = self._flick_path(flick)
+            self._learn_guide(flick, path)
             colors = (self.turn,) if self.turn_based else None
             hit = self.stones.flick(path, self._tip_radius(flick.finger), flick.power, flick.finger, colors)
             self.last_hit = (flick, hit)
@@ -521,6 +602,130 @@ class MainScreen:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
                 break
+
+    # --- beginner guide -------------------------------------------------------------------------
+
+    def _learn_guide(self, flick: Flick, path: list[np.ndarray]) -> None:
+        """Compares where the guide would have pointed with where the fingertip really went, and
+        nudges this player's correction toward it."""
+        if flick.finger != "index" or len(path) < 2:
+            return
+        held = flick.held_hands or [flick.held_hand]
+        guesses = [snap_motion(hand_on_board(self.pose_cleaner.clean(h), self.board_rect)) for h in held]
+        guesses = [g for g in guesses if g is not None]
+        actual = path[-1] - path[0]
+        if not guesses or float(np.linalg.norm(actual)) < 1e-6:
+            return
+        guess = np.mean(guesses, axis=0)
+        error = float(np.arctan2(guess[0] * actual[1] - guess[1] * actual[0], guess @ actual))
+        key = (self.turn, flick.handedness)
+        turn = self.guide_turn.get(key, 0.0)
+        turn += GUIDE_LEARN_RATE * (error - turn)
+        self.guide_turn[key] = float(np.clip(turn, -GUIDE_MAX_TURN, GUIDE_MAX_TURN))
+
+    def _draw_guide(self, screen: pygame.Surface, hand: Hand | None, points: np.ndarray | None) -> None:
+        """While the flick pose is held: the fingertip's path, the stone it would hit, and the way
+        that stone would go."""
+        if not self.beginner or hand is None or self.rotation_start is not None:
+            return
+        if self.turn_based and self.phase != "player":
+            return
+        if not hand.touching(INDEX_TIP, already_held=True):
+            return  # not in a flick pose
+        motion = snap_motion(points)
+        if motion is None:
+            return
+        motion = rotate(motion, self.guide_turn.get((self.turn, hand.handedness), 0.0))
+        distance = float(np.linalg.norm(motion))
+        follow = FOLLOW_THROUGH_M * self.stones.px_per_m
+        origin = points[INDEX_TIP] - self.board_rect.topleft
+        end = origin + motion * (distance + follow) / distance
+        colors = (self.turn,) if self.turn_based else None
+        aim = self.stones.aim([origin, end], self._tip_radius("index"), colors)
+
+        corner = np.array(self.board_rect.topleft)
+        screen.set_clip(self.board_rect)
+        if aim is None:
+            draw_arrow(screen, origin + corner, end + corner, GUIDE_MISS_COLOR, 3, dashed=True)
+        else:
+            color = self._hand_colors()[0]
+            stone, contact, push, _ = aim
+            center = stone.position + corner
+            draw_dashed(screen, origin + corner, contact + corner, GUIDE_MISS_COLOR, 3, dash=8)
+            pygame.draw.circle(screen, color, center, STONE_RADIUS + 5, 3)
+            start = center + push * (STONE_RADIUS + 8)
+            draw_arrow(screen, start, start + push * GUIDE_LENGTH, color, 5, dashed=True)
+        screen.set_clip(None)
+
+    def _update_pointer(self, hand: Hand | None, now: float) -> None:
+        """Moves the pointer with the pointing index finger, and presses the beginner mode button
+        once the pointer has rested on it for SELECT_TIME."""
+        if hand is not None and is_pointing(hand):
+            self.pointer = frame_to_screen(hand.points[INDEX_TIP], hand.frame_size)
+            self.pointer_seen = now
+        elif now - self.pointer_seen > POINTER_GRACE:
+            self.pointer = None
+        if self.result is not None or not self._pointing_at_button():
+            self.select_since, self.select_done = None, False
+            return
+        if self.select_done:
+            return
+        if self.select_since is None:
+            self.select_since = now
+        if now - self.select_since >= SELECT_TIME:
+            self._toggle_beginner(now)
+            self.select_done = True
+
+    def _pointing_at_button(self) -> bool:
+        return self.pointer is not None and BEGINNER_BUTTON.collidepoint(self.pointer)
+
+    def _draw_pointer(self, screen: pygame.Surface, now: float) -> None:
+        """The pointer, with a ring filling up while it rests on the button."""
+        if self.pointer is None or self.result is not None:
+            return
+        center = (round(self.pointer[0]), round(self.pointer[1]))
+        if self.select_since is not None and not self.select_done:
+            progress = min((now - self.select_since) / SELECT_TIME, 1.0)
+            rect = pygame.Rect(0, 0, 2 * POINTER_RING_RADIUS, 2 * POINTER_RING_RADIUS)
+            rect.center = center
+            pygame.draw.circle(screen, (40, 22, 12), center, POINTER_RING_RADIUS, 6)
+            if progress > 0:
+                start = np.pi / 2
+                pygame.draw.arc(screen, BEGINNER_ON_COLOR, rect, start - 2 * np.pi * progress, start, 6)
+        pygame.draw.circle(screen, (40, 22, 12), center, POINTER_RADIUS + 3)
+        pygame.draw.circle(screen, (255, 255, 255), center, POINTER_RADIUS)
+
+    def _draw_beginner(self, screen: pygame.Surface) -> None:
+        """The beginner mode badge under the left counter."""
+        on = self.beginner
+        title = self.badge_font.render(f"초보자 모드 {'ON' if on else 'OFF'}", True,
+                                       BEGINNER_ON_COLOR if on else (249, 229, 199))
+        hint = self.hint_font.render("검지로 가리키면 켜기/끄기", True, (205, 168, 121))
+        panel = BEGINNER_BUTTON
+        hovered = self._pointing_at_button()
+        backdrop = pygame.Surface(panel.size, pygame.SRCALPHA)
+        fill = (88, 49, 29, 245) if hovered else (43, 23, 14, 235)
+        pygame.draw.rect(backdrop, fill, backdrop.get_rect(), border_radius=16)
+        screen.blit(backdrop, panel)
+        border = BEGINNER_ON_COLOR if on or hovered else (129, 85, 48)
+        pygame.draw.rect(screen, border, panel, width=3 if on or hovered else 2, border_radius=16)
+        screen.blit(title, title.get_rect(center=(panel.centerx, panel.top + 30)))
+        screen.blit(hint, hint.get_rect(center=(panel.centerx, panel.top + 63)))
+
+    def _draw_beginner_note(self, screen: pygame.Surface, now: float) -> None:
+        """A message in the middle of the board right after beginner mode is switched."""
+        on = self.beginner
+        if self.beginner_note is None or now - self.beginner_note > BEGINNER_NOTE_TIME:
+            return
+        fade = 1 - (now - self.beginner_note) / BEGINNER_NOTE_TIME
+        text = self.note_font.render(f"초보자 모드 {'ON' if on else 'OFF'}", True,
+                                     BEGINNER_ON_COLOR if on else (249, 229, 199))
+        box = text.get_rect(center=self.board_rect.center).inflate(64, 32)
+        note = pygame.Surface(box.size, pygame.SRCALPHA)
+        pygame.draw.rect(note, (23, 11, 5, 200), note.get_rect(), border_radius=20)
+        note.blit(text, text.get_rect(center=note.get_rect().center))
+        note.set_alpha(round(255 * min(1.0, fade * 2)))
+        screen.blit(note, box)
 
     # --- board rotation -------------------------------------------------------------------------
 
@@ -670,14 +875,15 @@ class MainScreen:
             screen.blit(stone, stone_rect)
             screen.blit(count, count.get_rect(midleft=(stone_rect.right + 8, stone_rect.centery)))
 
-    def _draw_hand(self, screen: pygame.Surface, now: float) -> np.ndarray | None:
-        """Draws the active hand (other hands in view are ignored); returns its on-screen points."""
+    def _draw_hand(self, screen: pygame.Surface, now: float) -> tuple[Hand | None, np.ndarray | None]:
+        """Draws the active hand (other hands in view are ignored); returns it (smoothed) and its
+        on-screen points."""
         hands = self.tracker.hands()
         if not hands:
             self.hand_image = None
             if now - self.hand_seen > 1.0:
                 self.pose_cleaner.reset()  # the next hand may be someone else's
-            return None
+            return None, None
         self.hand_seen = now
         hand = self.pose_cleaner(hands[0], now)
         points = hand_on_board(hand, self.board_rect)
@@ -698,7 +904,7 @@ class MainScreen:
         self.hand_image = (hand, charged, rendered, sleeve)
         if rendered is not None:
             screen.blit(*rendered)
-        return points
+        return hand, points
 
     def _draw_flicks(self, screen: pygame.Surface, now: float) -> None:
         self.flick_effects = [e for e in self.flick_effects if now - e[0] < FLICK_EFFECT_TIME]
@@ -729,11 +935,7 @@ class MainScreen:
         pygame.draw.circle(screen, CPU_AIM_COLOR, center, STONE_RADIUS + 5, 3)
         length = (FLICK_ARROW_MIN + shot.power * (FLICK_ARROW_MAX - FLICK_ARROW_MIN)) * progress
         start = center + shot.direction * (STONE_RADIUS + 8)
-        dash = 14
-        for offset in np.arange(0, length, dash * 2):
-            a = start + shot.direction * offset
-            b = start + shot.direction * min(offset + dash, length)
-            pygame.draw.line(screen, CPU_AIM_COLOR, a, b, 4)
+        draw_dashed(screen, start, start + shot.direction * length, CPU_AIM_COLOR, 4)
 
     def _draw_turn(self, screen: pygame.Surface, now: float) -> None:
         """Whose turn it is, above the board (the result screen covers it once the match is over)."""
@@ -831,8 +1033,13 @@ class MainScreen:
         self._draw_cpu_aim(screen, now)
         self._draw_counters(screen)
         self._draw_turn(screen, now)
-        self._draw_hand(screen, now)
+        self._draw_beginner(screen)
+        hand, points = self._draw_hand(screen, now)
+        self._draw_guide(screen, hand, points)
+        self._update_pointer(hand, now)
         self._draw_flicks(screen, now)
+        self._draw_beginner_note(screen, now)
+        self._draw_pointer(screen, now)
         panel_bottom = self.webcam_panel.draw(screen, self._hand_colors()[0])
         self._draw_status(screen, panel_bottom + 16)
         screen.blit(self.controls_panel, self.controls_rect)

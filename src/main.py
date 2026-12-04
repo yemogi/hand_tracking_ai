@@ -95,6 +95,7 @@ def main() -> None:
     enable_dpi_awareness()
     pygame.init()
     active_screen: TitleScreen | MainScreen | None = None
+    beginner = False  # beginner mode carries over from one match to the next
     try:
         screen = pygame.display.set_mode(SCREEN_SIZE, pygame.SCALED)
         pygame.display.set_caption("Hand Tracking Alkkagi")
@@ -124,6 +125,7 @@ def main() -> None:
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                     if active_screen is not title_screen:
                         if isinstance(active_screen, MainScreen):
+                            beginner = active_screen.beginner
                             active_screen.close()  # stop the webcam and hand tracking threads
                         active_screen = title_screen
                         pygame.display.set_caption("Hand Tracking Alkkagi")
@@ -135,7 +137,7 @@ def main() -> None:
                     match = title_screen.handle_event(event)
                     if match is not None:
                         mode, stone_count, difficulty = match
-                        active_screen = MainScreen(ASSETS_DIR, stone_count, mode, difficulty)
+                        active_screen = MainScreen(ASSETS_DIR, stone_count, mode, difficulty, beginner)
                         caption = f"{mode} ({difficulty})" if difficulty else mode
                         pygame.display.set_caption(f"Hand Tracking Alkkagi - {caption}")
                 elif isinstance(active_screen, MainScreen):
