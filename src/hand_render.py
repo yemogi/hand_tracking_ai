@@ -12,44 +12,39 @@ from hand_tracking import CHARGE_DISTANCE, FLICK_FINGERS, MIDDLE_MCP, THUMB_TIP,
 
 SUPERSAMPLE = 2  # draw at 2x and scale down for smooth edges
 
-OUTLINE = (92, 52, 52)
-SKIN = (255, 206, 165)
-SKIN_SHADOW = (236, 170, 132)
-SKIN_DEEP = (220, 150, 116)  # shaded underside of fingers and the far edge of the palm
-SKIN_LIGHT = (255, 226, 196)  # lit ridge along each finger
-CREASE = (214, 140, 110)  # knuckle creases
-PALM_SKIN = (255, 218, 186)
-PALM_PAD = (255, 207, 188)  # soft, close to PALM_SKIN so the pads read as gentle swells
-PALM_LINE = (232, 162, 140)
-BLUSH = (255, 170, 160)
-GLOSS = (255, 243, 230)
-KNUCKLE = (255, 228, 202)  # shine on the back-of-hand knuckles
-NAIL = (255, 232, 226)
-NAIL_EDGE = (232, 170, 160)
-NAIL_MOON = (255, 246, 242)
-CUFF = (250, 249, 255)
-CUFF_SHADOW = (214, 218, 236)
+# Classic cartoon glove: white with a thick ink outline and a little cool-gray shading.
+OUTLINE = (22, 20, 26)
+GLOVE = (255, 255, 255)
+GLOVE_SHADE = (222, 225, 234)  # shadow side of fingers, palm and cuff
+GLOVE_DEEP = (196, 200, 214)  # stitching on the back and the inside of the cuff rim
+GLOSS = (255, 255, 255)
 DOT = (255, 255, 255)
 STAR = (255, 222, 89)
 DROP_SHADOW = (0, 0, 0, 60)
 
 LIGHT_DIR = np.array([-0.6, -0.8])  # light comes from the upper left
-OUTLINE_WIDTH = 0.025  # all sizes below are in hand sizes (wrist to middle knuckle)
+OUTLINE_WIDTH = 0.04  # all sizes below are in hand sizes (wrist to middle knuckle)
 SHADOW_OFFSET = np.array([0.08, 0.14])
 
 PALM = (0, 1, 5, 9, 13, 17)
-PALM_ROUNDING = 0.08
-FINGER_LENGTH = 0.84  # shorter, stubbier fingers read as cuter
+PALM_ROUNDING = 0.1
+FINGER_LENGTH = 0.9  # a bit shorter than real, but long enough for the glove's sausage fingers to read
 CONTACT_RANGE = 0.7  # thumb-fingertip distance (hand sizes) below which the drawn tips are kept together
-NAIL_MIN_STRAIGHTNESS = 0.5  # a finger bent more than this (cosine between first and last segment) hides its nail
-# Landmark chains (base to tip) and joint radii.
+FOLD_MIN_BEND = 0.3  # radians; a joint bent more than this gets an ink fold line on its inner side
+FOLD_FULL_BEND = 1.3  # radians; bend at which the fold line reaches its full length
+# Landmark chains (base to tip) and joint radii. Glove fingers are plump and end in a slightly
+# swollen, rounded tip.
 FINGERS = {
-    "thumb": ((1, 2, 3, 4), (0.1, 0.092, 0.085, 0.082)),
-    "index": ((5, 6, 7, 8), (0.068, 0.065, 0.062, 0.061)),
-    "middle": ((9, 10, 11, 12), (0.07, 0.067, 0.064, 0.063)),
-    "ring": ((13, 14, 15, 16), (0.066, 0.063, 0.06, 0.059)),
-    "pinky": ((17, 18, 19, 20), (0.058, 0.055, 0.053, 0.052)),
+    "thumb": ((1, 2, 3, 4), (0.13, 0.116, 0.108, 0.11)),
+    "index": ((5, 6, 7, 8), (0.094, 0.088, 0.086, 0.092)),
+    "middle": ((9, 10, 11, 12), (0.096, 0.09, 0.088, 0.094)),
+    "ring": ((13, 14, 15, 16), (0.091, 0.085, 0.083, 0.089)),
+    "pinky": ((17, 18, 19, 20), (0.08, 0.075, 0.073, 0.078)),
 }
+CUFF_START = 0.02  # cuff runs from here (hand sizes past the wrist) ...
+CUFF_END = 0.3  # ... to its rolled rim, flaring like a bell
+CUFF_WIDTH = (0.3, 0.44)  # half width at the wrist and at the rim
+CUFF_RIM = 0.06  # thickness of the rolled rim
 SLEEVE_RADIUS = 0.3
 SLEEVE_LENGTH = 1.6
 
@@ -299,18 +294,6 @@ def _rounded_polygon(surface: pygame.Surface, color, points: list[np.ndarray], r
         _capsule(surface, color, point, points[(i + 1) % len(points)], radius, radius)
 
 
-_ELLIPSE_ANGLES: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-
-
-def _ellipse(center: np.ndarray, axis: np.ndarray, length: float, width: float, steps: int = 20) -> np.ndarray:
-    if steps not in _ELLIPSE_ANGLES:
-        t = np.linspace(0, 2 * math.pi, steps, endpoint=False)
-        _ELLIPSE_ANGLES[steps] = (np.cos(t)[:, None], np.sin(t)[:, None])
-    cos, sin = _ELLIPSE_ANGLES[steps]
-    normal = np.array([-axis[1], axis[0]])
-    return center + cos * (axis * length / 2) + sin * (normal * width / 2)
-
-
 def _star(center: np.ndarray, outer: float, inner: float, angle: float) -> list[np.ndarray]:
     points = []
     for i in range(10):
@@ -425,16 +408,22 @@ def _draw_sleeve(surface: pygame.Surface, shape: _HandShape, sleeve: tuple[int, 
 
 
 def _draw_cuff(surface: pygame.Surface, shape: _HandShape, outline: float, light: np.ndarray) -> None:
-    s, r = shape.scale, shape.arm_r
-    puffs = [shape.wrist + shape.away * s * 0.32 + shape.across * r * t for t in np.linspace(-1.0, 1.0, 5)]
-    for puff in puffs:
-        pygame.draw.circle(surface, OUTLINE, puff, s * 0.15 + outline)
-    for puff in puffs:
-        pygame.draw.circle(surface, CUFF_SHADOW, puff, s * 0.15)
-    for puff in puffs:
-        pygame.draw.circle(surface, CUFF, puff + light * 1.2, s * 0.12)
-    for puff in puffs:
-        pygame.draw.circle(surface, DOT, puff + light * 2.6, s * 0.035)
+    """Bell-shaped glove cuff flaring from the wrist, ending in a thick rolled rim."""
+    s, w, away, across = shape.scale, shape.wrist, shape.away, shape.across
+    near, far = w + away * s * CUFF_START, w + away * s * CUFF_END
+    near_w, far_w = CUFF_WIDTH[0] * s, CUFF_WIDTH[1] * s
+    bell = [near - across * near_w, near + across * near_w, far + across * far_w, far - across * far_w]
+    rim_a, rim_b, rim_r = far - across * far_w, far + across * far_w, CUFF_RIM * s
+
+    # The rim goes on top of the bell, so draw the bell first with its own outline.
+    _rounded_polygon(surface, OUTLINE, bell, outline)
+    pygame.draw.polygon(surface, GLOVE_SHADE, bell)
+    centroid = np.mean(bell, axis=0)
+    pygame.draw.polygon(surface, GLOVE, [centroid + (q - centroid) * 0.8 + light * 1.4 for q in bell])
+    _capsule(surface, OUTLINE, rim_a, rim_b, rim_r + outline, rim_r + outline)
+    _capsule(surface, GLOVE_SHADE, rim_a, rim_b, rim_r, rim_r)
+    shrink = across * rim_r * 0.25
+    _capsule(surface, GLOVE, rim_a + shrink + light * 0.8, rim_b - shrink + light * 0.8, rim_r * 0.62, rim_r * 0.62)
 
 
 def _draw_palm(surface: pygame.Surface, shape: _HandShape, palm_faces: bool, outline: float,
@@ -442,73 +431,64 @@ def _draw_palm(surface: pygame.Surface, shape: _HandShape, palm_faces: bool, out
     s, p = shape.scale, shape.points
     rounding = s * PALM_ROUNDING
     _rounded_polygon(surface, OUTLINE, shape.palm, rounding + outline)
-    _rounded_polygon(surface, SKIN_SHADOW, shape.palm, rounding)
+    _rounded_polygon(surface, GLOVE_SHADE, shape.palm, rounding)
     centroid = np.mean(shape.palm, axis=0)
-    inset = [centroid + (q - centroid) * 0.88 + light * 1.2 for q in shape.palm]
-    face = PALM_SKIN if palm_faces else SKIN
-    _rounded_polygon(surface, face, inset, rounding * 0.9)
-    line = max(1, round(outline * 0.55))
+    inset = [centroid + (q - centroid) * 0.86 + light * 1.3 for q in shape.palm]
+    _rounded_polygon(surface, GLOVE, inset, rounding * 0.9)
 
     if palm_faces:
-        # Fleshy pads under the fingers and at the base of the thumb, then the three palm lines.
-        pygame.draw.polygon(surface, PALM_PAD, _ellipse(centroid + shape.up * s * 0.05, shape.up, s * 0.42, s * 0.5))
-        thenar = _lerp(p[1], centroid, 0.45)
-        pygame.draw.polygon(surface, PALM_PAD, _ellipse(thenar, _unit(p[2] - p[0]), s * 0.36, s * 0.2))
-        heart_start = _lerp(p[17], p[0], 0.2)
-        heart_end = _lerp(_lerp(p[5], p[9], 0.5), centroid, 0.3)
-        heart = _curve(heart_start, _lerp(p[13], centroid, 0.55), heart_end)
-        life_start = _lerp(_lerp(p[5], p[1], 0.45), centroid, 0.15)
-        life_end = _lerp(p[0], p[1], 0.45)
-        life = _curve(life_start, _lerp(centroid, p[1], 0.15), life_end)
-        head = _curve(life_start, centroid, _lerp(p[17], p[0], 0.5))
-        for crease in (heart, life, head):
-            pygame.draw.lines(surface, PALM_LINE, False, crease, line)
+        # A single ink fold where the thumb's mound meets the palm, as on a cartoon glove.
+        start = _lerp(_lerp(p[5], p[1], 0.4), centroid, 0.25)
+        end = _lerp(p[0], p[1], 0.35)
+        fold = _curve(start, _lerp(centroid, p[1], 0.2), end)
+        pygame.draw.lines(surface, OUTLINE, False, fold, max(1, round(outline * 0.6)))
+        for dot in (fold[0], fold[-1]):
+            pygame.draw.circle(surface, OUTLINE, dot, outline * 0.3)
     else:
-        # Back of the hand: soft shine on the knuckles and a broad highlight.
-        gloss_at = centroid + light * 4 + shape.up * s * 0.08
-        pygame.draw.polygon(surface, GLOSS, _ellipse(gloss_at, _unit(shape.across + shape.up * 0.4), s * 0.34, s * 0.13))
-        for knuckle in (5, 9, 13, 17):
-            spot = _lerp(p[knuckle], centroid, 0.12) + light * 1.5
-            pygame.draw.polygon(surface, KNUCKLE, _ellipse(spot, shape.across, s * 0.11, s * 0.06, 12))
+        # Back of the glove: three stitched seams running from the wrist toward the knuckles.
+        heel = _lerp(p[0], centroid, 0.35)
+        line = max(1, round(outline * 0.5))
+        for a, b in ((5, 9), (9, 13), (13, 17)):
+            target = _lerp(p[a], p[b], 0.5)
+            seam_start, seam_end = _lerp(heel, target, 0.3), _lerp(heel, target, 0.72)
+            pygame.draw.line(surface, GLOVE_DEEP, seam_start, seam_end, line)
+            for dot in (seam_start, seam_end):
+                pygame.draw.circle(surface, GLOVE_DEEP, dot, line * 0.5)
+
+
+def _draw_fold(surface: pygame.Surface, finger: "_Finger", j: int, outline: float) -> None:
+    """Ink line on the inner side of a bent joint: the glove fabric pinching as the finger bends.
+
+    A straight joint gets only a faint gray crease; the more the joint bends, the deeper the
+    fold line reaches into the finger."""
+    before, here, after = finger.joints[j - 1], finger.joints[j], finger.joints[j + 1]
+    d0, d1 = _unit(here - before), _unit(after - here)
+    bend = math.acos(float(np.clip(d0 @ d1, -1.0, 1.0)))
+    radius = finger.radii[j]
+    if bend < FOLD_MIN_BEND:
+        along = _unit(after - before)
+        across = np.array([-along[1], along[0]])
+        half = radius * 0.4
+        pygame.draw.lines(surface, GLOVE_SHADE, False,
+                          _curve(here - across * half, here + along * radius * 0.12, here + across * half, 8),
+                          max(1, round(outline * 0.45)))
+        return
+    inner = _unit(d1 - d0)
+    depth = 0.35 + 0.5 * min(1.0, (bend - FOLD_MIN_BEND) / (FOLD_FULL_BEND - FOLD_MIN_BEND))
+    start = here + inner * (radius + outline * 0.5)
+    end = here + inner * radius * (1 - depth)
+    width = max(1, round(outline * 0.75))
+    pygame.draw.line(surface, OUTLINE, start, end, width)
+    pygame.draw.circle(surface, OUTLINE, end, width * 0.5)
 
 
 def _draw_finger(surface: pygame.Surface, name: str, finger: "_Finger", palm_faces: bool,
                  outline: float, light: np.ndarray) -> None:
     finger.draw(surface, OUTLINE, grow=outline, base_cap=False)
-    finger.draw(surface, SKIN_DEEP)
-    finger.draw(surface, SKIN_SHADOW, shrink=0.9, offset=light * 0.5)
-    finger.draw(surface, SKIN, shrink=0.74, offset=light * 1.1)
-    # Lit ridge along the finger, stopping short of the tip.
-    ridge = _Finger.__new__(_Finger)
-    ridge.joints, ridge.radii = finger.joints[:-1] + [_lerp(finger.joints[-2], finger.joints[-1], 0.6)], finger.radii
-    ridge.draw(surface, SKIN_LIGHT, shrink=0.28, offset=light * 2.4)
-
-    # Creases across the bendable joints.
-    line = max(1, round(outline * 0.5))
+    finger.draw(surface, GLOVE_SHADE)
+    finger.draw(surface, GLOVE, shrink=0.8, offset=light * 1.2)
     for j in (1, 2):
-        before, here, after = finger.joints[j - 1], finger.joints[j], finger.joints[j + 1]
-        along = _unit(after - before)
-        across = np.array([-along[1], along[0]])
-        half = finger.radii[j] * 0.5
-        bulge = along * finger.radii[j] * (0.15 if palm_faces else -0.15)
-        pygame.draw.lines(surface, CREASE, False, _curve(here - across * half, here + bulge, here + across * half, 8), line)
-
-    tip, radius = finger.joints[-1], finger.radii[-1]
-    if palm_faces:
-        pygame.draw.circle(surface, BLUSH, tip + finger.tip_dir * radius * 0.2, radius * 0.55)
-        pygame.draw.circle(surface, GLOSS, tip + light * 1.6, radius * 0.22)
-        return
-    # Back of the hand: a rounded fingernail with a pale moon and a glint. A curled finger shows
-    # its knuckle to the camera, not its nail.
-    straightness = float(_unit(finger.joints[1] - finger.joints[0]) @ _unit(finger.joints[3] - finger.joints[2]))
-    if straightness < NAIL_MIN_STRAIGHTNESS:
-        return
-    nail_at = tip - finger.tip_dir * radius * 0.05
-    length, width = radius * 1.45, radius * 1.2
-    pygame.draw.polygon(surface, NAIL_EDGE, _ellipse(nail_at, finger.tip_dir, length + outline * 0.8, width + outline * 0.8))
-    pygame.draw.polygon(surface, NAIL, _ellipse(nail_at, finger.tip_dir, length, width))
-    pygame.draw.polygon(surface, NAIL_MOON, _ellipse(nail_at - finger.tip_dir * length * 0.28, finger.tip_dir, length * 0.32, width * 0.6))
-    pygame.draw.circle(surface, DOT, nail_at + light * 1.4 + finger.tip_dir * length * 0.15, radius * 0.16)
+        _draw_fold(surface, finger, j, outline)
 
 
 def _draw_charge_star(surface: pygame.Surface, shape: _HandShape, outline: float, now: float) -> None:
