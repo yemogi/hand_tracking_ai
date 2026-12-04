@@ -87,14 +87,22 @@ SLAP_HAND = "Right"
 SLAP_DISTANCE = 1.5  # hand sizes the palm must travel sideways ...
 SLAP_TIME = 0.4  # ... within this many seconds
 SLAP_STRAIGHTNESS = 0.8  # vertical travel may be at most this fraction of the sideways travel (about 39 degrees)
-SLAP_OPEN_FINGERS = 3  # of index/middle/ring/pinky, at least this many must be stretched out
-# Motion blur garbles the fingers mid-swing, so the hand only has to look open on one frame of it.
+# All five fingers (thumb included) must be stretched out; a half-closed hand never rotates the board.
+SLAP_THUMB_GAP = 0.5  # hand sizes the thumb tip must be from the index tip (a pinch is not an open hand)
+# Motion blur garbles the fingers mid-swing, so not every frame has to look open, but at least this
+# fraction of the swing's frames must, so one lucky frame of a pinched hand can't trigger it.
+SLAP_OPEN_RATIO = 0.7
+# The thumb pressed on the index tip anywhere in the swing or this many seconds before it cancels the
+# slap: the pinch shows clearly while the hand is still, before blur sets in.
+SLAP_PINCH_LOOKBACK = 0.5
 SLAP_MIN_FRAMES = 3  # frames the swing must be seen on, so a single tracking jump can't fake one
 SLAP_MAX_STEP = 1.0  # hand sizes the palm may move between two frames of a swing; more is a tracking jump
 SLAP_MAX_BACKTRACK = 0.3  # hand sizes the palm may drift back rightward mid-swing
 SLAP_COOLDOWN = 1.2  # seconds before another slap counts
 SLAP_PROGRESS_TIME = 2.0  # seconds the longest recent swing stays on the status panel
 FINGER_JOINTS = ((6, 8), (10, 12), (14, 16), (18, 20))  # (PIP, tip) of the four fingers
+THUMB_IP = 3
+PINKY_MCP = 17
 
 # Pointing: only the index finger stretched out, the middle, ring and pinky fingers curled. Moves a
 # pointer over the whole screen to pick on-screen buttons.
@@ -372,13 +380,16 @@ class FlickDetector:
 
 
 def is_open(hand: Hand) -> bool:
-    """True when the fingers are stretched out (each tip farther from the wrist than its middle joint)."""
-    wrist = hand.points[WRIST]
-    stretched = sum(
-        np.linalg.norm(hand.points[tip] - wrist) > np.linalg.norm(hand.points[pip] - wrist)
-        for pip, tip in FINGER_JOINTS
-    )
-    return stretched >= SLAP_OPEN_FINGERS
+    """True when all five fingers are stretched out: each finger tip farther from the wrist than its
+    middle joint, and the thumb tip farther from the pinky knuckle than the thumb's own joint (a thumb
+    folded across the palm brings its tip toward the pinky), and the thumb tip well away from the
+    index tip (pressing them together is the flick pose, not an open hand)."""
+    p = hand.points
+    wrist = p[WRIST]
+    fingers = all(np.linalg.norm(p[tip] - wrist) > np.linalg.norm(p[pip] - wrist) for pip, tip in FINGER_JOINTS)
+    thumb = np.linalg.norm(p[THUMB_TIP] - p[PINKY_MCP]) > np.linalg.norm(p[THUMB_IP] - p[PINKY_MCP])
+    apart = hand.separation(INDEX_TIP) > SLAP_THUMB_GAP
+    return bool(fingers and thumb and apart)
 
 
 def is_pointing(hand: Hand) -> bool:
@@ -412,6 +423,7 @@ class SlapDetector:
     cooldown_until: float = 0.0
     # (time, hand sizes) of the longest leftward swing lately, so the player can see how close they got.
     progress: tuple[float, float] | None = None
+    last_pinch_time: float = -1e9  # when the thumb was last seen pressed on the index tip
 
     @property
     def last_position(self) -> np.ndarray | None:
@@ -427,6 +439,8 @@ class SlapDetector:
             _, last, last_size, _ = self.history[-1]
             if np.linalg.norm(center - last) > SLAP_MAX_STEP * min(last_size, hand.size_px):
                 self.history = []
+        if hand.touching(INDEX_TIP):
+            self.last_pinch_time = now
         self.history.append((now, center, hand.size_px, is_open(hand)))
         self.history = [entry for entry in self.history if now - entry[0] <= SLAP_TIME]
         if now < self.cooldown_until:
@@ -448,7 +462,11 @@ class SlapDetector:
             travel = -dx / size
             if self.progress is None or now - self.progress[0] > SLAP_PROGRESS_TIME or travel > self.progress[1]:
                 self.progress = (now, travel)
-            if travel < SLAP_DISTANCE or not any(entry[3] for entry in self.history[index:]):
+            if travel < SLAP_DISTANCE:
+                continue
+            if sum(entry[3] for entry in swing) < SLAP_OPEN_RATIO * len(swing):
+                continue
+            if self.last_pinch_time >= start_time - SLAP_PINCH_LOOKBACK:
                 continue
             self.history = []
             self.cooldown_until = now + SLAP_COOLDOWN
