@@ -220,7 +220,7 @@ def fixed_size_pose(hand: Hand, size: float) -> np.ndarray:
 
 def _keep_contact(hand: Hand, shape: np.ndarray, size: float) -> None:
     """Shortening each finger toward its own base pulls a thumb and fingertip that touch apart
-    (the thumb and middle finger grow from far apart, so they separate the most). Moves the
+    (the thumb and index finger grow from different bases). Moves the
     pair's tips back together, matching how they sit in the camera image."""
     tip = min(FLICK_FINGERS.values(), key=hand.thumb_distance)
     closeness = hand.thumb_distance(tip)
