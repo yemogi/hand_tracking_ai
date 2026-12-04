@@ -1,11 +1,13 @@
 """Hand pose estimation and flick (finger snap) detection.
 
 A flick is detected per hand as:
-  1. CHARGE  - the thumb tip and the index or middle fingertip are pressed together for a moment.
+  1. CHARGE  - the thumb tip and the index fingertip are pressed together for a moment.
   2. RELEASE - they snap apart within a short time window.
 Whichever digit moved more relative to the palm is the one that flicked:
-  - the index/middle finger snapping out  -> a forward flick
-  - the thumb snapping out from under it   -> a thumb flick (hits backward / sideways)
+  - the index finger snapping out        -> an index flick
+  - the thumb snapping out from under it -> a thumb flick (hits backward / sideways)
+Only these two exist: middle-finger flicks were dropped because the middle fingertip is mostly
+hidden behind the thumb and MediaPipe tracks it too poorly to tell a flick from noise.
 The flick's direction and power come from how far and how fast that tip moved.
 """
 
@@ -27,17 +29,13 @@ WRIST = 0
 THUMB_TIP = 4
 INDEX_TIP = 8
 MIDDLE_MCP = 9
-MIDDLE_TIP = 12
-FLICK_FINGERS = {"index": INDEX_TIP, "middle": MIDDLE_TIP}  # fingers paired with the thumb
+FLICK_FINGERS = {"index": INDEX_TIP}  # fingers paired with the thumb
 PALM_CENTER = (0, 5, 9, 13, 17)
 HAND_CONNECTIONS = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
 
 # Flick tuning. Distances are in "hand sizes" (wrist to middle-finger knuckle length),
 # so they work the same whether the hand is near or far from the camera.
 CHARGE_DISTANCE = 0.45  # fingertip within this distance of the thumb tip (in the image) counts as held
-# The middle finger is longer and the thumb presses on its nail from further back, so its tip sits
-# further from the thumb tip (and is more often hidden behind it): it gets a looser limit.
-FINGER_CHARGE_SCALE = {"index": 1.0, "middle": 1.25}
 # The image distance alone is fooled when the tips only overlap on screen but are far apart in depth,
 # so a charge only starts if the tips are also this close in 3D (MediaPipe world landmarks, same
 # hand-size units). It is loose on purpose: in a flick pose the thumb presses on the fingernail, so the
@@ -123,13 +121,12 @@ class Hand:
 
     def touching(self, tip: int, already_held: bool = False) -> bool:
         """True when a fingertip is pressed against the thumb tip."""
-        scale = FINGER_CHARGE_SCALE["middle" if tip == MIDDLE_TIP else "index"]
-        if self.thumb_distance(tip) > CHARGE_DISTANCE * scale:
+        if self.thumb_distance(tip) > CHARGE_DISTANCE:
             return False
         if already_held:
             return True
         depth_aware = self.thumb_distance_3d(tip)
-        return depth_aware is None or depth_aware <= CHARGE_DISTANCE_3D * scale
+        return depth_aware is None or depth_aware <= CHARGE_DISTANCE_3D
 
     @property
     def size_px(self) -> float:
@@ -158,7 +155,7 @@ class Hand:
 @dataclass
 class Flick:
     handedness: str
-    finger: str  # "index", "middle" or "thumb"
+    finger: str  # "index" or "thumb"
     origin: np.ndarray  # flicking tip position (frame pixels) right before the release
     direction: np.ndarray  # unit vector in frame pixel space
     speed: float  # peak speed of the flicking tip relative to the palm, m/s
@@ -349,7 +346,6 @@ class FlickDetector:
         if not candidates:
             return None
         self.cooldown_until = now + FLICK_COOLDOWN
-        # If both pairs released at once (e.g. the whole hand opened), keep the faster one.
         return max(candidates, key=lambda flick: flick.speed)
 
 

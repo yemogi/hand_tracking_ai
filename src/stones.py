@@ -28,7 +28,7 @@ STONE_ELASTICITY = 0.92  # per shape; stone-on-stone restitution is the product 
 STOP_SPEED_M = 0.005  # m/s; slower stones are stopped
 
 # The flicking finger, modeled as a small mass hitting the stone.
-FINGER_MASS_KG = {"index": 0.010, "middle": 0.012, "thumb": 0.016}  # effective mass of the flicking digit
+FINGER_MASS_KG = {"index": 0.010, "thumb": 0.016}  # effective mass of the flicking digit
 FINGER_ELASTICITY = 0.5  # restitution between a fingertip (soft) and a stone
 FOLLOW_THROUGH_M = 0.03  # the fingertip keeps going this far past its last tracked position
 # Fingertip speed at impact, from the flick's power (0-1). A real flick hits at a few m/s, which the
