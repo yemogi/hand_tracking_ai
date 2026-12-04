@@ -6,7 +6,7 @@ import numpy as np
 import pygame
 
 from hand_render import FINGERS, PoseCleaner, fixed_size_pose, render_cartoon_hand
-from hand_tracking import HAND_CONNECTIONS, THUMB_TIP, FLICK_FINGERS, Flick, Hand, HandTracker
+from hand_tracking import HAND_CONNECTIONS, SLAP_DISTANCE, THUMB_TIP, FLICK_FINGERS, Flick, Hand, HandTracker
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
 from webcam import Webcam
@@ -93,6 +93,12 @@ CPU_AIM_TIME = 0.8  # seconds the computer's aim line shows before it flicks
 CPU_AIM_COLOR = (255, 214, 120)
 TURN_TEXT_COLOR = (249, 229, 199)
 ACTIVE_PANEL_COLOR = (255, 214, 120)
+
+# Board rotation: slapping with the right hand turns the board a quarter turn to the left.
+ROTATE_TIME = 0.7  # seconds the turn takes
+ROTATE_LIFT = 22  # extra px the board's shadow drops halfway through, as if the board were lifted
+BOARD_SHADOW_OFFSET = 13  # px the board's shadow falls below it
+BOARD_LAYER_PADDING = STONE_RADIUS + 24  # room around the board for stones (and their shadows) at the edge
 
 
 def restore_board_grid(board: np.ndarray) -> np.ndarray:
@@ -226,6 +232,27 @@ def make_board_stone_shadow() -> pygame.Surface:
     shadow.fill((25, 12, 6))
     pygame.surfarray.pixels_alpha(shadow)[:] = opacity.T
     return shadow
+
+
+def make_board_shadow() -> pygame.Surface:
+    """The board's soft drop shadow, centered on the board so it can be turned with it."""
+    padding = 24
+    shadow = pygame.Surface((BOARD_SIZE + 2 * padding, BOARD_SIZE + 2 * padding), pygame.SRCALPHA)
+    rect = pygame.Rect(padding, padding, BOARD_SIZE, BOARD_SIZE)
+    for spread, opacity in ((36, 12), (24, 25), (12, 55), (0, 110)):
+        pygame.draw.rect(shadow, (0, 0, 0, opacity), rect.inflate(spread, spread), border_radius=18 + spread // 2)
+    return shadow
+
+
+def rotation_scale(angle: float) -> float:
+    """How much to shrink a square turned by `angle` (radians) so its bounding box keeps the
+    unturned size: the turning board stays inside its own footprint and never covers the stone
+    bowls or panels beside it."""
+    return 1 / (abs(np.cos(angle)) + abs(np.sin(angle)))
+
+
+def ease_in_out(t: float) -> float:
+    return 4 * t**3 if t < 0.5 else 1 - (-2 * t + 2) ** 3 / 2
 
 
 def play_area(frame_size: tuple[int, int]) -> tuple[float, float, float]:
@@ -371,7 +398,8 @@ class MainScreen:
         self.mode = mode
         self.difficulty = difficulty or DEFAULT_DIFFICULTY
         self.single_player = mode == SINGLE_PLAYER_MODE
-        self.board = load_board(assets_dir)
+        self.upright_board = load_board(assets_dir)
+        self.board = self.upright_board
         table = pygame.image.load(assets_dir / "alkkagi-game-table.png").convert()
         self.background = pygame.transform.smoothscale(table, SCREEN_SIZE)
         center = (SCREEN_SIZE[0] // 2, SCREEN_SIZE[1] // 2)
@@ -389,15 +417,7 @@ class MainScreen:
         self.result_font = pygame.font.SysFont(KOREAN_FONTS, 96, bold=True)
         self.count_font = pygame.font.Font(None, 80)
 
-        self.shadow = pygame.Surface(SCREEN_SIZE, pygame.SRCALPHA)
-        shadow_rect = self.board_rect.move(0, 13)
-        for spread, opacity in ((36, 12), (24, 25), (12, 55), (0, 110)):
-            pygame.draw.rect(
-                self.shadow,
-                (0, 0, 0, opacity),
-                shadow_rect.inflate(spread, spread),
-                border_radius=18 + spread // 2,
-            )
+        self.shadow = make_board_shadow()
 
         self.webcam = Webcam()
         self.tracker = HandTracker(self.webcam, assets_dir / "models" / "hand_landmarker.task")
@@ -427,6 +447,9 @@ class MainScreen:
         self.planner: CpuPlanner | None = None
         self.cpu_shot: Shot | None = None
         self.winner: str | None = None
+        self.board = self.upright_board  # a new game starts with the board turned back upright
+        self.rotation_start: float | None = None  # when the board started turning, while it turns
+        self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
         self.stones.clear()
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
@@ -440,6 +463,8 @@ class MainScreen:
     def handle_event(self, event: pygame.event.Event) -> None:
         if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
             self.reset_stones()
+        elif event.type == pygame.KEYDOWN and event.key == pygame.K_q:
+            self._request_rotation(time.monotonic())  # same as a slap, for playing without a camera
 
     # --- flicks -> physics ----------------------------------------------------------------------
 
@@ -477,6 +502,44 @@ class MainScreen:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
                 break
+
+    # --- board rotation -------------------------------------------------------------------------
+
+    def _request_rotation(self, now: float) -> None:
+        if self.rotation_start is not None:
+            return
+        if self.phase != "player":
+            self.slap_note = (now, "slap ignored - not your turn")
+        elif not self.stones.settled:
+            self.slap_note = (now, "slap ignored - stones still moving")
+        else:
+            self.slap_note = (now, "Slap! board turned left")
+            self.rotation_start = now
+            self.flick_effects = []  # their arrows point the old way
+
+    def _update_rotation(self, now: float) -> None:
+        if self.rotation_start is not None and now - self.rotation_start >= ROTATE_TIME:
+            self.rotation_start = None
+            self.board = pygame.transform.rotate(self.board, 90)  # exact quarter turn, counterclockwise
+            self.stones.rotate_left()
+
+    def _draw_rotating_board(self, screen: pygame.Surface, now: float) -> None:
+        """The board and its stones mid-turn: turned as one piece, shrunk to stay in its footprint."""
+        t = ease_in_out(min((now - self.rotation_start) / ROTATE_TIME, 1.0))
+        degrees = 90 * t
+        scale = rotation_scale(np.radians(degrees))
+        center = np.array(self.board_rect.center, dtype=float)
+
+        lift = BOARD_SHADOW_OFFSET + ROTATE_LIFT * np.sin(np.pi * t)
+        shadow = pygame.transform.rotozoom(self.shadow, degrees, scale)
+        screen.blit(shadow, shadow.get_rect(center=center + (0, lift)))
+
+        padding = BOARD_LAYER_PADDING
+        layer = pygame.Surface((BOARD_SIZE + 2 * padding,) * 2, pygame.SRCALPHA)
+        layer.blit(self.board, (padding, padding))
+        self._draw_stones(layer, (padding, padding))
+        layer = pygame.transform.rotozoom(layer, degrees, scale)
+        screen.blit(layer, layer.get_rect(center=center))
 
     # --- turns (single player) ------------------------------------------------------------------
 
@@ -516,16 +579,17 @@ class MainScreen:
 
     # --- drawing --------------------------------------------------------------------------------
 
-    def _draw_stones(self, screen: pygame.Surface) -> None:
+    def _draw_stones(self, screen: pygame.Surface, origin: tuple[int, int]) -> None:
+        """Draws the stones with the board's top-left corner at `origin` on `screen`."""
         # The table light comes from the upper right.
         shadow_rect = self.stone_shadow.get_rect()
         for stone in self.stones.stones:
             if stone.on_board:
-                x, y = self.board_rect.topleft + stone.position
+                x, y = origin + stone.position
                 shadow_rect.center = (x - 7, y + 9)
                 screen.blit(self.stone_shadow, shadow_rect)
         for stone in self.stones.stones:
-            center = self.board_rect.topleft + stone.position
+            center = origin + stone.position
             image = self.stone_images[stone.color]
             if stone.falling is not None:
                 # Drop off the board edge: shrink and fade out.
@@ -675,11 +739,16 @@ class MainScreen:
         if self.tracker.recent_speeds:
             speeds = " ".join(f"{s:.2f}" for s in self.tracker.recent_speeds)
             lines.append((f"  recent m/s: {speeds}", IGNORED_HAND_COLOR))
-        rejection = self.tracker.last_rejection(time.monotonic())
+        now = time.monotonic()
+        rejection = self.tracker.last_rejection(now)
         if rejection is not None:
             lines.append((f"  not a flick: {rejection}", CHARGED_COLOR))
+        elif self.slap_note is not None and now - self.slap_note[0] < 2.0:
+            lines.append((f"  {self.slap_note[1]}", HAND_COLOR))
+        elif (swing := self.tracker.slap_progress(now)) is not None:
+            lines.append((f"  slap swing {swing:.1f} / {SLAP_DISTANCE} hand sizes", IGNORED_HAND_COLOR))
         lines.append(("", WEBCAM_TEXT_COLOR))
-        lines.append(("R: reset stones   ESC: menu", IGNORED_HAND_COLOR))
+        lines.append(("R: reset   Q/slap: turn board   ESC: menu", IGNORED_HAND_COLOR))
 
         panel = pygame.Rect(0, top, WEBCAM_PANEL_WIDTH, STATUS_PANEL_HEIGHT)
         panel.centerx = self.webcam_panel.center_x
@@ -694,16 +763,24 @@ class MainScreen:
     def draw(self, screen: pygame.Surface) -> None:
         now = time.monotonic()
         dt, self.last_time = now - self.last_time, now
+        if self.tracker.pop_slaps():
+            self._request_rotation(now)
+        self._update_rotation(now)
         flicks = self.tracker.pop_flicks()
-        self._apply_flicks(flicks)
+        if self.rotation_start is None:  # flicks while the board turns hit nothing
+            self._apply_flicks(flicks)
         self.stones.update(dt)
         if self.single_player:
             self._update_turn(now)
 
         screen.blit(self.background, (0, 0))
-        screen.blit(self.shadow, (0, 0))
-        screen.blit(self.board, self.board_rect)
-        self._draw_stones(screen)
+        if self.rotation_start is not None:
+            self._draw_rotating_board(screen, now)
+        else:
+            shadow_center = (self.board_rect.centerx, self.board_rect.centery + BOARD_SHADOW_OFFSET)
+            screen.blit(self.shadow, self.shadow.get_rect(center=shadow_center))
+            screen.blit(self.board, self.board_rect)
+            self._draw_stones(screen, self.board_rect.topleft)
         self._draw_cpu_aim(screen, now)
         self._draw_counters(screen)
         self._draw_turn(screen, now)
