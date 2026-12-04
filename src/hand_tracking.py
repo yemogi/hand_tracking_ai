@@ -96,6 +96,12 @@ SLAP_COOLDOWN = 1.2  # seconds before another slap counts
 SLAP_PROGRESS_TIME = 2.0  # seconds the longest recent swing stays on the status panel
 FINGER_JOINTS = ((6, 8), (10, 12), (14, 16), (18, 20))  # (PIP, tip) of the four fingers
 
+# Pointing: only the index finger stretched out, the middle, ring and pinky fingers curled. Moves a
+# pointer over the whole screen to pick on-screen buttons.
+INDEX_CHAIN = (5, 6, 7, 8)  # knuckle to tip
+CURLED_FINGERS = FINGER_JOINTS[1:]  # middle, ring, pinky
+INDEX_STRAIGHTNESS = 0.85  # knuckle-to-tip distance / summed bone lengths of a stretched index finger
+
 # Active hand lock: only one hand plays at a time.
 LOST_TIMEOUT = 1.0  # seconds the active hand may go unseen before another hand can take over
 MAX_JUMP = 2.0  # hand sizes the palm may move between frames and still count as the same hand
@@ -373,6 +379,22 @@ def is_open(hand: Hand) -> bool:
         for pip, tip in FINGER_JOINTS
     )
     return stretched >= SLAP_OPEN_FINGERS
+
+
+def is_pointing(hand: Hand) -> bool:
+    """True when only the index finger is stretched out and the middle, ring and pinky fingers are
+    curled. Read in 3D (world landmarks) when available, so it works whatever way the hand faces."""
+    points = hand.points if hand.world is None else hand.world
+    wrist = points[WRIST]
+
+    def reach(landmark: int) -> float:
+        return float(np.linalg.norm(points[landmark] - wrist))
+
+    bones = sum(float(np.linalg.norm(points[b] - points[a])) for a, b in zip(INDEX_CHAIN, INDEX_CHAIN[1:]))
+    span = float(np.linalg.norm(points[INDEX_TIP] - points[INDEX_CHAIN[0]]))
+    index_out = span >= INDEX_STRAIGHTNESS * bones and reach(INDEX_TIP) > reach(INDEX_CHAIN[1])
+    curled = all(reach(tip) < reach(pip) for pip, tip in CURLED_FINGERS)
+    return index_out and curled and not hand.touching(INDEX_TIP)
 
 
 @dataclass

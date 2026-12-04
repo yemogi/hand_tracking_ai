@@ -149,6 +149,20 @@ class StoneBoard:
 
         The stone is pushed mostly along the fingertip's movement at that moment, turned toward the
         contact normal by OFF_CENTER_EFFECT, and hit softer the more glancing the contact is."""
+        aim = self.aim(path, tip_radius, colors)
+        if aim is None:
+            return None
+        stone, contact, push, impact = aim
+        velocity = push * stone_speed_m(power, finger, impact) * self.px_per_m
+        body_velocity = stone.body.velocity
+        stone.body.velocity = body_velocity + type(body_velocity)(*velocity)
+        return Hit(stone, contact, velocity)
+
+    def aim(
+        self, path: list[np.ndarray], tip_radius: float, colors: tuple[str, ...] | None = None,
+    ) -> tuple[Stone, np.ndarray, np.ndarray, float] | None:
+        """What a fingertip sweeping `path` would hit, without hitting it: (stone, fingertip center
+        at contact, unit direction the stone would be sent, impact factor), or None for a miss."""
         found = self._first_contact(path, tip_radius + HIT_MARGIN_M * self.px_per_m, colors)
         if found is None:
             return None
@@ -158,11 +172,7 @@ class StoneBoard:
         facing = max(float(moving @ normal), 0.0)
         push = moving + (normal - moving) * OFF_CENTER_EFFECT
         push /= max(float(np.linalg.norm(push)), 1e-9)
-        impact = 1 - OFF_CENTER_EFFECT * (1 - facing)
-        velocity = push * stone_speed_m(power, finger, impact) * self.px_per_m
-        body_velocity = stone.body.velocity
-        stone.body.velocity = body_velocity + type(body_velocity)(*velocity)
-        return Hit(stone, contact, velocity)
+        return stone, contact, push, 1 - OFF_CENTER_EFFECT * (1 - facing)
 
     def strike(self, stone: Stone, direction: np.ndarray, power: float, finger: str = "index") -> Hit:
         """A clean, head-on flick of `stone` along `direction` at `power` (0-1), as the computer
