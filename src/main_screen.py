@@ -8,6 +8,7 @@ import pygame
 from hand_render import FINGERS, PoseCleaner, fixed_size_pose, render_cartoon_hand
 from hand_tracking import HAND_CONNECTIONS, SLAP_DISTANCE, THUMB_TIP, FLICK_FINGERS, Flick, Hand, HandTracker
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot
+from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
 from webcam import Webcam
 
@@ -409,12 +410,12 @@ class MainScreen:
         self.stone_images = {side: make_stone(table, crop) for side, crop in STONE_CROPS.items()}
         self.stone_shadow = make_board_stone_shadow()
         self.stones = StoneBoard((BOARD_SIZE, BOARD_SIZE), STONE_DIAMETER_PX)
+        self.result: ResultScreen | None = None  # the victory/defeat screen once a match is over
         self.reset_stones()
         self.counter_panel = make_counter_panel()
         font = pygame.font.SysFont(KOREAN_FONTS, 34, bold=True)
         self.labels = {side: font.render(side, True, (249, 229, 199)) for side in STONE_CROPS}
         self.turn_font = pygame.font.SysFont(KOREAN_FONTS, 40, bold=True)
-        self.result_font = pygame.font.SysFont(KOREAN_FONTS, 96, bold=True)
         self.count_font = pygame.font.Font(None, 80)
 
         self.shadow = make_board_shadow()
@@ -447,6 +448,9 @@ class MainScreen:
         self.planner: CpuPlanner | None = None
         self.cpu_shot: Shot | None = None
         self.winner: str | None = None
+        if self.result is not None:
+            self.result.close()
+            self.result = None
         self.board = self.upright_board  # a new game starts with the board turned back upright
         self.rotation_start: float | None = None  # when the board started turning, while it turns
         self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
@@ -570,6 +574,11 @@ class MainScreen:
         black, white = self.stones.count(PLAYER_SIDE), self.stones.count(CPU_SIDE)
         if black == 0 or white == 0:
             self.winner = None if black == white else (PLAYER_SIDE if black else CPU_SIDE)
+            outcome = {PLAYER_SIDE: VICTORY, CPU_SIDE: DEFEAT}.get(self.winner, DRAW)
+            counts = {PLAYER_SIDE: black, CPU_SIDE: white}
+            self.result = ResultScreen(
+                outcome, SCREEN_SIZE, KOREAN_FONTS, counts, self.stone_images, self.difficulty
+            )
             self._set_phase("over")
             return
         self.turn = CPU_SIDE if self.turn == PLAYER_SIDE else PLAYER_SIDE
@@ -679,23 +688,10 @@ class MainScreen:
             pygame.draw.line(screen, CPU_AIM_COLOR, a, b, 4)
 
     def _draw_turn(self, screen: pygame.Surface, now: float) -> None:
-        """Whose turn it is, above the board, and the result once the match is over."""
+        """Whose turn it is, above the board (the result screen covers it once the match is over)."""
         if not self.single_player:
             return
         if self.phase == "over":
-            dim = pygame.Surface(self.board_rect.size, pygame.SRCALPHA)
-            dim.fill((0, 0, 0, 120))
-            screen.blit(dim, self.board_rect)
-            if self.winner == PLAYER_SIDE:
-                text, color = "승리!", (255, 222, 120)
-            elif self.winner == CPU_SIDE:
-                text, color = "패배...", (200, 200, 220)
-            else:
-                text, color = "무승부", TURN_TEXT_COLOR
-            title = self.result_font.render(text, True, color)
-            screen.blit(title, title.get_rect(center=self.board_rect.center))
-            hint = self.turn_font.render("R: 다시 시작   ESC: 메뉴", True, TURN_TEXT_COLOR)
-            screen.blit(hint, hint.get_rect(midtop=(self.board_rect.centerx, self.board_rect.centery + 70)))
             message = "게임 종료"
         elif self.turn == PLAYER_SIDE:
             message = "내 차례 (흑돌)" if self.phase == "player" else "돌이 멈추길 기다리는 중..."
@@ -787,7 +783,11 @@ class MainScreen:
         panel_bottom = self.webcam_panel.draw(screen)
         self._draw_status(screen, panel_bottom + 16)
         screen.blit(self.controls_panel, self.controls_rect)
+        if self.result is not None:
+            self.result.draw(screen, now)
 
     def close(self) -> None:
+        if self.result is not None:
+            self.result.close()
         self.tracker.close()
         self.webcam.close()
