@@ -113,6 +113,8 @@ ACTIVE_PANEL_COLOR = (255, 214, 120)
 GUIDE_MIN_SNAP = 0.25  # hand sizes the fingertip still has to travel to straighten; less shows no guide
 GUIDE_LENGTH = 300  # px of the dashed line showing where the hit stone goes
 GUIDE_MISS_COLOR = (200, 200, 200)
+GUIDE_OUTLINE_SHADE = 0.3  # guide lines get a rim this dark a shade of their color, to stand out on the wood
+GUIDE_OUTLINE = 3  # px of that rim on each side
 # The guide is a geometric guess, so it learns from the player's real flicks: the angle between the
 # guessed and the real fingertip movement is averaged in at this rate, per player and hand.
 GUIDE_LEARN_RATE = 0.3
@@ -365,12 +367,16 @@ def draw_dashed(
 
 def draw_arrow(
     screen: pygame.Surface, start: np.ndarray, end: np.ndarray, color: tuple[int, ...], width: int,
-    dashed: bool = False,
+    dashed: bool = False, outline: int = 0,
 ) -> None:
-    if dashed:
-        draw_dashed(screen, start, end, color, width)
-    else:
-        pygame.draw.line(screen, color, start, end, width)
+    """outline > 0 rims the arrow with that many px of a darker shade of its color, so light colors
+    stay visible on the wooden board."""
+    rim = shade(color)
+    for line_color, line_width in ([(rim, width + outline * 2)] if outline else []) + [(color, width)]:
+        if dashed:
+            draw_dashed(screen, start, end, line_color, line_width)
+        else:
+            pygame.draw.line(screen, line_color, start, end, line_width)
     direction = end - start
     length = float(np.linalg.norm(direction))
     if length < 1:
@@ -378,9 +384,15 @@ def draw_arrow(
     unit = direction / length
     normal = np.array([-unit[1], unit[0]])
     head = width * 4
-    pygame.draw.polygon(
-        screen, color, [end, end - unit * head + normal * head * 0.6, end - unit * head - normal * head * 0.6]
-    )
+    tip = [end, end - unit * head + normal * head * 0.6, end - unit * head - normal * head * 0.6]
+    pygame.draw.polygon(screen, color, tip)
+    if outline:
+        pygame.draw.polygon(screen, rim, tip, outline)
+
+
+def shade(color: tuple[int, ...]) -> tuple[int, ...]:
+    """A darker version of color (alpha kept), for rims that set it off from the board."""
+    return (*(int(v * GUIDE_OUTLINE_SHADE) for v in color[:3]), *color[3:])
 
 
 def rotate(vector: np.ndarray, angle: float) -> np.ndarray:
@@ -646,15 +658,17 @@ class MainScreen:
         corner = np.array(self.board_rect.topleft)
         screen.set_clip(self.board_rect)
         if aim is None:
-            draw_arrow(screen, origin + corner, end + corner, GUIDE_MISS_COLOR, 3, dashed=True)
+            draw_arrow(screen, origin + corner, end + corner, GUIDE_MISS_COLOR, 3, dashed=True, outline=GUIDE_OUTLINE)
         else:
             color = self._hand_colors()[0]
             stone, contact, push, _ = aim
             center = stone.position + corner
+            draw_dashed(screen, origin + corner, contact + corner, shade(GUIDE_MISS_COLOR), 3 + GUIDE_OUTLINE * 2, dash=8)
             draw_dashed(screen, origin + corner, contact + corner, GUIDE_MISS_COLOR, 3, dash=8)
+            pygame.draw.circle(screen, shade(color), center, STONE_RADIUS + 5 + GUIDE_OUTLINE, 3 + GUIDE_OUTLINE * 2)
             pygame.draw.circle(screen, color, center, STONE_RADIUS + 5, 3)
             start = center + push * (STONE_RADIUS + 8)
-            draw_arrow(screen, start, start + push * GUIDE_LENGTH, color, 5, dashed=True)
+            draw_arrow(screen, start, start + push * GUIDE_LENGTH, color, 5, dashed=True, outline=GUIDE_OUTLINE)
         screen.set_clip(None)
 
     def _update_pointer(self, hand: Hand | None, now: float) -> None:
