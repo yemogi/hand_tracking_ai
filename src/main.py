@@ -3,11 +3,80 @@ from pathlib import Path
 
 import pygame
 
-from main_screen import MainScreen, SCREEN_SIZE
+from main_screen import KOREAN_FONTS, MainScreen, SCREEN_SIZE
 from title_screen import TitleScreen
 
 
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
+
+
+class ExitDialog:
+    def __init__(self) -> None:
+        width, height = SCREEN_SIZE
+        self.close_button = pygame.Rect(width - 76, 15, 48, 48)
+        self.panel = pygame.Rect(0, 0, 540, 220)
+        self.panel.center = (width // 2, height // 2)
+        self.yes_button = pygame.Rect(self.panel.centerx - 165, self.panel.bottom - 82, 154, 54)
+        self.no_button = self.yes_button.move(176, 0)
+        font = pygame.font.SysFont(KOREAN_FONTS, 34, bold=True)
+        button_font = pygame.font.SysFont(KOREAN_FONTS, 25, bold=True)
+        text_color = (255, 237, 207)
+        self.question = font.render("게임을 종료하시겠습니까?", True, text_color)
+        self.answers = [button_font.render(text, True, text_color) for text in ("예", "아니오")]
+        self.shade = pygame.Surface(SCREEN_SIZE, pygame.SRCALPHA)
+        self.shade.fill((17, 9, 5, 164))
+        self.background: pygame.Surface | None = None
+        self.focus = self.no_button
+
+    def request(self, screen: pygame.Surface) -> None:
+        if self.background is None:
+            self.background = screen.copy()
+            self.focus = self.no_button
+
+    def handle_event(self, event: pygame.event.Event) -> bool:
+        if event.type == pygame.KEYDOWN:
+            if event.key in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_TAB):
+                self.focus = self.no_button if self.focus is self.yes_button else self.yes_button
+            elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                if self.focus is self.yes_button:
+                    return True
+                self.background = None
+            elif event.key == pygame.K_ESCAPE:
+                self.background = None
+        elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+            if self.yes_button.collidepoint(event.pos):
+                return True
+            if self.no_button.collidepoint(event.pos):
+                self.background = None
+        return False
+
+    def draw(self, screen: pygame.Surface) -> None:
+        mouse = pygame.mouse.get_pos()
+        if self.background is None:
+            radius = self.close_button.width // 2
+            center = self.close_button.center
+            hovered = self.close_button.collidepoint(mouse)
+            pygame.draw.circle(screen, (37, 20, 13), (center[0], center[1] + 3), radius)
+            pygame.draw.circle(screen, (119, 71, 41) if hovered else (60, 35, 24), center, radius)
+            pygame.draw.circle(screen, (228, 184, 123), center, radius, width=2)
+            x, y = center
+            pygame.draw.line(screen, (255, 237, 207), (x - 8, y - 8), (x + 8, y + 8), width=3)
+            pygame.draw.line(screen, (255, 237, 207), (x + 8, y - 8), (x - 8, y + 8), width=3)
+            return
+
+        screen.blit(self.background, (0, 0))
+        screen.blit(self.shade, (0, 0))
+        pygame.draw.rect(screen, (28, 14, 8), self.panel.move(0, 8), border_radius=24)
+        pygame.draw.rect(screen, (55, 31, 20), self.panel, border_radius=24)
+        pygame.draw.rect(screen, (199, 146, 90), self.panel, width=2, border_radius=24)
+        screen.blit(self.question, self.question.get_rect(center=(self.panel.centerx, self.panel.top + 74)))
+        for button, answer in zip((self.yes_button, self.no_button), self.answers):
+            hovered = button.collidepoint(mouse)
+            fill = (134, 78, 46) if hovered else (88, 49, 29)
+            border = (255, 220, 164) if hovered or button is self.focus else (189, 136, 85)
+            pygame.draw.rect(screen, fill, button, border_radius=15)
+            pygame.draw.rect(screen, border, button, width=2, border_radius=15)
+            screen.blit(answer, answer.get_rect(center=button.center))
 
 
 def enable_dpi_awareness() -> None:
@@ -30,6 +99,7 @@ def main() -> None:
         screen = pygame.display.set_mode(SCREEN_SIZE, pygame.SCALED)
         pygame.display.set_caption("Hand Tracking Alkkagi")
         title_screen = TitleScreen(ASSETS_DIR)
+        exit_dialog = ExitDialog()
         active_screen = title_screen
         clock = pygame.time.Clock()
 
@@ -37,8 +107,20 @@ def main() -> None:
         while running:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
-                    running = False
-                    break
+                    exit_dialog.request(screen)
+                    continue
+                if exit_dialog.background is not None:
+                    if exit_dialog.handle_event(event):
+                        running = False
+                        break
+                    continue
+                if (
+                    event.type == pygame.MOUSEBUTTONUP
+                    and event.button == 1
+                    and exit_dialog.close_button.collidepoint(event.pos)
+                ):
+                    exit_dialog.request(screen)
+                    continue
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                     if active_screen is not title_screen:
                         if isinstance(active_screen, MainScreen):
@@ -61,7 +143,9 @@ def main() -> None:
 
             if not running:
                 break
-            active_screen.draw(screen)
+            if exit_dialog.background is None:
+                active_screen.draw(screen)
+            exit_dialog.draw(screen)
             pygame.display.flip()
             clock.tick(60)
     finally:
