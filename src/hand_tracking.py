@@ -84,11 +84,14 @@ REJECTION_SHOW_TIME = 2.0  # seconds a rejected-flick reason stays available for
 # Slap: the open right hand swings fast toward the player's left, like slapping someone's cheek.
 # It rotates the board. The camera image is mirrored, so the player's left is smaller x.
 SLAP_HAND = "Right"
-SLAP_DISTANCE = 1.2  # hand sizes the palm must travel sideways ...
-SLAP_TIME = 0.45  # ... within this many seconds
-SLAP_STRAIGHTNESS = 1.5  # vertical travel may be at most this fraction of the sideways travel (about 56 degrees)
-SLAP_OPEN_FINGERS = 2  # of index/middle/ring/pinky, at least this many must be stretched out
+SLAP_DISTANCE = 1.5  # hand sizes the palm must travel sideways ...
+SLAP_TIME = 0.4  # ... within this many seconds
+SLAP_STRAIGHTNESS = 0.8  # vertical travel may be at most this fraction of the sideways travel (about 39 degrees)
+SLAP_OPEN_FINGERS = 3  # of index/middle/ring/pinky, at least this many must be stretched out
 # Motion blur garbles the fingers mid-swing, so the hand only has to look open on one frame of it.
+SLAP_MIN_FRAMES = 3  # frames the swing must be seen on, so a single tracking jump can't fake one
+SLAP_MAX_STEP = 1.0  # hand sizes the palm may move between two frames of a swing; more is a tracking jump
+SLAP_MAX_BACKTRACK = 0.3  # hand sizes the palm may drift back rightward mid-swing
 SLAP_COOLDOWN = 1.2  # seconds before another slap counts
 SLAP_PROGRESS_TIME = 2.0  # seconds the longest recent swing stays on the status panel
 FINGER_JOINTS = ((6, 8), (10, 12), (14, 16), (18, 20))  # (PIP, tip) of the four fingers
@@ -395,7 +398,14 @@ class SlapDetector:
     def update(self, hand: Hand, now: float) -> Slap | None:
         # Tracking often drops frames during a fast swing; the window is kept by time, not frame
         # count, so the swing still counts from whatever frames were seen.
-        self.history.append((now, palm_center(hand.points), hand.size_px, is_open(hand)))
+        center = palm_center(hand.points)
+        if self.history:
+            # A big jump since the last frame means tracking lost the hand or swapped to another one
+            # (a mislabeled left hand, a hand entering the view); nothing before it belongs to this swing.
+            _, last, last_size, _ = self.history[-1]
+            if np.linalg.norm(center - last) > SLAP_MAX_STEP * min(last_size, hand.size_px):
+                self.history = []
+        self.history.append((now, center, hand.size_px, is_open(hand)))
         self.history = [entry for entry in self.history if now - entry[0] <= SLAP_TIME]
         if now < self.cooldown_until:
             return None
@@ -405,6 +415,13 @@ class SlapDetector:
             size = min(start_size, end_size)  # a blurred frame can make the hand look bigger
             dx, dy = end - start
             if -dx <= 0 or abs(dy) > SLAP_STRAIGHTNESS * -dx:
+                continue
+            swing = self.history[index:]
+            if len(swing) < SLAP_MIN_FRAMES:
+                continue
+            # The palm must keep heading left; a wobble back and forth is not a swing.
+            xs = [entry[1][0] for entry in swing]
+            if max(b - a for a, b in zip(xs, xs[1:])) > SLAP_MAX_BACKTRACK * size:
                 continue
             travel = -dx / size
             if self.progress is None or now - self.progress[0] > SLAP_PROGRESS_TIME or travel > self.progress[1]:
