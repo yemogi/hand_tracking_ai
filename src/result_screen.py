@@ -343,6 +343,7 @@ class ResultScreen:
         counts: dict[str, int],
         stone_images: dict[str, pygame.Surface],
         difficulty: str | None = None,
+        winner: str | None = None,  # two players: the winning side ("흑돌"/"백돌") for a VICTORY
     ) -> None:
         self.outcome = outcome
         self.size = screen_size
@@ -358,8 +359,12 @@ class ResultScreen:
         hint_font = pygame.font.SysFont(fonts, 34, bold=True)
 
         if outcome == VICTORY:
-            self.title = render_title(title_font, "승리!", (255, 246, 196), (255, 170, 40), (92, 44, 8), 9)
-            against = f"난이도 {difficulty} 컴퓨터를 이겼어요!" if difficulty else "컴퓨터를 이겼어요!"
+            title = f"{winner} 승리!" if winner else "승리!"
+            self.title = render_title(title_font, title, (255, 246, 196), (255, 170, 40), (92, 44, 8), 9)
+            if winner:
+                against = f"{winner}이 이겼어요!"
+            else:
+                against = f"난이도 {difficulty} 컴퓨터를 이겼어요!" if difficulty else "컴퓨터를 이겼어요!"
             subtitle, subtitle_color = f"축하합니다!  {against}", (255, 240, 205)
             self.backdrop_color, self.backdrop_alpha = (40, 18, 4), 165
             self.glow = radial_glow(560, (255, 196, 80), 150)
