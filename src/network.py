@@ -18,7 +18,9 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import ClientConnection, connect
 
 
-SERVER_URL = os.environ.get("ALKKAGI_SERVER", "ws://localhost:8765")
+# The shared cloud server (see render.yaml); ALKKAGI_SERVER points a game elsewhere, such as
+# ws://localhost:8765 for a server run on this PC during development.
+SERVER_URL = os.environ.get("ALKKAGI_SERVER", "wss://alkkagi-relay.onrender.com")
 PROTOCOL_VERSION = 1  # bumped when game messages change; both players must match
 # The free cloud server sleeps after 15 idle minutes and takes about a minute to wake up.
 CONNECT_TIMEOUT = 90.0  # seconds
