@@ -1,4 +1,5 @@
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -12,7 +13,7 @@ from hand_tracking import (
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
-from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
+from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
 from webcam import Webcam
 
 
@@ -497,6 +498,14 @@ class WebcamPanel:
         return rect.bottom
 
 
+@dataclass
+class PowerImpact:
+    started_at: float
+    stone: Stone
+    contact: pygame.Vector2
+    direction: pygame.Vector2
+
+
 class MainScreen:
     def __init__(
         self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None,
@@ -580,7 +589,7 @@ class MainScreen:
         self.side_views = {PLAYER_SIDE: 0, CPU_SIDE: 2}
         self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
         self.stones.clear()
-        self.power_impacts: list[tuple[float, pygame.Vector2, pygame.Vector2, str]] = []
+        self.power_impacts: list[PowerImpact] = []
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
         for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[self.stone_count]):
@@ -792,6 +801,11 @@ class MainScreen:
         self.board = pygame.transform.rotate(self.board, 90 * quarters)  # exact, counterclockwise
         for _ in range(quarters):
             self.stones.rotate_left()
+        board_center = pygame.Vector2(BOARD_SIZE / 2, BOARD_SIZE / 2)
+        angle = -90 * quarters
+        for impact in self.power_impacts:
+            impact.contact = board_center + (impact.contact - board_center).rotate(angle)
+            impact.direction.rotate_ip(angle)
         self.quarter_turns = (self.quarter_turns + quarters) % 4
         self.flick_effects = []  # their arrows point the old way
 
@@ -813,6 +827,7 @@ class MainScreen:
         padding = BOARD_LAYER_PADDING
         layer = pygame.Surface((BOARD_SIZE + 2 * padding,) * 2, pygame.SRCALPHA)
         layer.blit(self.board, (padding, padding))
+        self._draw_power_impacts(layer, now, (padding, padding))
         self._draw_stones(layer, (padding, padding))
         layer = pygame.transform.rotozoom(layer, degrees, scale)
         screen.blit(layer, layer.get_rect(center=center))
@@ -968,32 +983,36 @@ class MainScreen:
 
     def _start_power_impact(self, hit: Hit, now: float) -> None:
         hit.impact_shown = True
-        center = pygame.Vector2(*(self.board_rect.topleft + hit.contact))
-        direction = pygame.Vector2(*hit.velocity).normalize()
-        self.power_impacts.append((now, center, direction, hit.stone.color))
+        self.power_impacts.append(
+            PowerImpact(now, hit.stone, pygame.Vector2(*hit.contact), pygame.Vector2(*hit.velocity))
+        )
 
-    def _draw_power_impacts(self, screen: pygame.Surface, now: float) -> None:
+    def _draw_power_impacts(self, screen: pygame.Surface, now: float, origin: tuple[int, int]) -> None:
         self.power_impacts = [
-            impact for impact in self.power_impacts if now - impact[0] < POWER_IMPACT_TIME
+            impact for impact in self.power_impacts if now - impact.started_at < POWER_IMPACT_TIME
         ]
-        for start, center, direction, color in self.power_impacts:
-            age = now - start
+        for impact in self.power_impacts:
+            age = now - impact.started_at
             progress = age / POWER_IMPACT_TIME
-            travel = 1 - (1 - progress) ** 3
-            length = 0.55 + 0.45 * min(progress / 0.26, 1)
+            velocity = pygame.Vector2(*impact.stone.body.velocity)
+            if velocity:
+                impact.direction = velocity
+            direction = impact.direction.normalize()
             angle = -pygame.Vector2(1, 0).angle_to(direction)
-            flash_image, trail_image = self.power_impact_images[color]
-            trail = pygame.transform.rotozoom(trail_image, angle, length)
+            flash_image, trail_image = self.power_impact_images[impact.stone.color]
+            trail = pygame.transform.rotozoom(trail_image, angle, 1.0)
             trail.set_alpha(round(255 * (1 - progress) ** 1.15))
-            offset = POWER_IMPACT_SIZE * (0.66 * travel - 0.32 * length)
-            screen.blit(trail, trail.get_rect(center=center + direction * offset))
+            # The bright end meets the moving stone. The rest of the sprite trails behind it.
+            stone_center = pygame.Vector2(*impact.stone.body.position) + origin
+            trail_center = stone_center - direction * (trail_image.get_width() / 2)
+            screen.blit(trail, trail.get_rect(center=trail_center))
 
             if age < POWER_FLASH_TIME:
                 flash_progress = age / POWER_FLASH_TIME
                 size = round(POWER_IMPACT_SIZE * (0.32 + 0.36 * flash_progress))
                 flash = pygame.transform.smoothscale(flash_image, (size, size))
                 flash.set_alpha(round(255 * (1 - flash_progress) ** 1.65))
-                screen.blit(flash, flash.get_rect(center=center))
+                screen.blit(flash, flash.get_rect(center=impact.contact + origin))
 
     def _draw_flicks(self, screen: pygame.Surface, now: float) -> None:
         self.flick_effects = [e for e in self.flick_effects if now - e[0] < FLICK_EFFECT_TIME]
@@ -1118,6 +1137,7 @@ class MainScreen:
             shadow_center = (self.board_rect.centerx, self.board_rect.centery + BOARD_SHADOW_OFFSET)
             screen.blit(self.shadow, self.shadow.get_rect(center=shadow_center))
             screen.blit(self.board, self.board_rect)
+            self._draw_power_impacts(screen, now, self.board_rect.topleft)
             self._draw_stones(screen, self.board_rect.topleft)
         self._draw_cpu_aim(screen, now)
         self._draw_counters(screen)
@@ -1134,7 +1154,6 @@ class MainScreen:
         screen.blit(self.controls_panel, self.controls_rect)
         if self.result is not None:
             self.result.draw(screen, now)
-        self._draw_power_impacts(screen, now)
 
     def close(self) -> None:
         if self.result is not None:
