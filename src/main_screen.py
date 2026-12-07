@@ -90,11 +90,11 @@ HAND_REACH = 0.35  # knuckles to the hitting fingertip in a flick pose, in hand 
 CHARGED_COLOR = (255, 80, 80)
 IGNORED_HAND_COLOR = (150, 150, 150)  # hands other than the active one, webcam panel only
 FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
-POWER_IMPACT_MIN_POWER = 0.9  # flicks at least this strong (0-1) that knock an opponent off get the burst
+POWER_IMPACT_MIN_POWER = 0.8  # flicks at least this strong (0-1) that knock an opponent off get the burst
 # Speed trail: a flick at SPEED_TRAIL_MIN_POWER or more flashes where the fingertip struck and leaves a
 # trail behind the struck stone for SPEED_TRAIL_TIME.
 SPEED_TRAIL_TIME = 0.75
-SPEED_TRAIL_MIN_POWER = 0.90
+SPEED_TRAIL_MIN_POWER = 0.80
 SPEED_TRAIL_SIZE = 242  # maximum trail width in logical pixels
 SPEED_FLASH_TIME = 0.22
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
