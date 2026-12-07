@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pygame
 
-from main_screen import KOREAN_FONTS, MainScreen, SCREEN_SIZE
+from lobby_screen import LobbyScreen
+from main_screen import KOREAN_FONTS, NETWORK_MODE, MainScreen, SCREEN_SIZE
 from title_screen import TitleScreen
 
 
@@ -94,7 +95,7 @@ def enable_dpi_awareness() -> None:
 def main() -> None:
     enable_dpi_awareness()
     pygame.init()
-    active_screen: TitleScreen | MainScreen | None = None
+    active_screen: TitleScreen | LobbyScreen | MainScreen | None = None
     beginner = False  # beginner mode carries over from one match to the next
     try:
         screen = pygame.display.set_mode(SCREEN_SIZE, pygame.SCALED)
@@ -126,7 +127,7 @@ def main() -> None:
                     if active_screen is not title_screen:
                         if isinstance(active_screen, MainScreen):
                             beginner = active_screen.beginner
-                            active_screen.close()  # stop the webcam and hand tracking threads
+                        active_screen.close()  # stop the webcam, hand tracking and network threads
                         active_screen = title_screen
                         pygame.display.set_caption("Hand Tracking Alkkagi")
                         continue
@@ -134,24 +135,34 @@ def main() -> None:
                         running = False
                         break
                 if active_screen is title_screen:
-                    match = title_screen.handle_event(event)
-                    if match is not None:
-                        mode, stone_count, difficulty = match
-                        active_screen = MainScreen(ASSETS_DIR, stone_count, mode, difficulty, beginner)
-                        caption = f"{mode} ({difficulty})" if difficulty else mode
+                    choice = title_screen.handle_event(event)
+                    if choice is not None and choice.mode == NETWORK_MODE:
+                        active_screen = LobbyScreen(title_screen.background, choice.host, choice.stone_count)
+                        pygame.display.set_caption(f"Hand Tracking Alkkagi - {choice.mode}")
+                    elif choice is not None:
+                        active_screen = MainScreen(
+                            ASSETS_DIR, choice.stone_count, choice.mode, choice.difficulty, beginner
+                        )
+                        caption = f"{choice.mode} ({choice.difficulty})" if choice.difficulty else choice.mode
                         pygame.display.set_caption(f"Hand Tracking Alkkagi - {caption}")
-                elif isinstance(active_screen, MainScreen):
+                else:
                     active_screen.handle_event(event)
 
             if not running:
                 break
+            if isinstance(active_screen, LobbyScreen):
+                network_match = active_screen.update()
+                if network_match is not None:
+                    active_screen = MainScreen(
+                        ASSETS_DIR, network_match.stone_count, NETWORK_MODE, None, beginner, network_match
+                    )
             if exit_dialog.background is None:
                 active_screen.draw(screen)
             exit_dialog.draw(screen)
             pygame.display.flip()
             clock.tick(60)
     finally:
-        if isinstance(active_screen, MainScreen):
+        if isinstance(active_screen, (LobbyScreen, MainScreen)):
             active_screen.close()
         pygame.quit()
 

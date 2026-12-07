@@ -3,3 +3,4 @@ mediapipe
 numpy
 pygame
 pymunk
+websockets>=14
