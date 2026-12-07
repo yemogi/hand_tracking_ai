@@ -13,6 +13,7 @@ from hand_tracking import (
     HandTracker, is_pointing,
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
+from network import NetworkMatch
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
 from webcam import Webcam
@@ -108,6 +109,12 @@ CPU_SIDE = "백돌"
 # Local two-player match: black and white take turns at the same camera, black first. Each
 # player's board orientation (slap turns) is remembered and restored when their turn comes.
 TWO_PLAYER_MODE = "2인 대전"
+# Network match: each player flicks their own color on their own PC, the host black. The player
+# whose turn it is sends the shot (struck stone and its velocity); once the stones stop, that same
+# player sends where every stone ended up, and the other board takes those positions so the two
+# never drift apart. Positions go over the network as on the upright board, whatever each player's view.
+NETWORK_MODE = "2인 대전(네트워크)"
+SETTLE_GRACE = 2.0  # seconds the receiving board may keep sliding before it takes the sender's positions
 TURN_PAUSE = 0.5  # seconds after every stone stopped before the next turn starts
 CPU_THINK_TIME = 1.0  # minimum seconds the computer "thinks" before aiming
 CPU_AIM_TIME = 0.8  # seconds the computer's aim line shows before it flicks
@@ -514,9 +521,13 @@ class SpeedTrail:
 class MainScreen:
     def __init__(
         self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None,
-        beginner: bool = False,
+        beginner: bool = False, network: NetworkMatch | None = None,
     ) -> None:
         self.mode = mode
+        self.network = network
+        self.my_side = network.side if network is not None else PLAYER_SIDE  # the color flicked at this PC
+        self.pending_settle: tuple[float, list] | None = None  # (when it came, the shooter's final stones)
+        self.network_note: str | None = None  # why the network match stopped
         self.beginner = beginner  # show where the flick will send the stone
         self.beginner_note: float | None = None  # when beginner mode was last switched
         # Learned guide correction (radians) per (side, hand), from the player's real flicks.
@@ -528,7 +539,7 @@ class MainScreen:
         self.difficulty = difficulty or DEFAULT_DIFFICULTY
         self.single_player = mode == SINGLE_PLAYER_MODE
         self.two_player = mode == TWO_PLAYER_MODE
-        self.turn_based = self.single_player or self.two_player
+        self.turn_based = self.single_player or self.two_player or network is not None
         self.upright_board = load_board(assets_dir)
         self.board = self.upright_board
         table = pygame.image.load(assets_dir / "alkkagi-game-table.png").convert()
@@ -575,10 +586,12 @@ class MainScreen:
         """Places the starting formation for the chosen number of stones (board pixels) and gives
         the first turn to the player."""
         # Turn state. Single player: "player" -> "settle" -> "cpu_think" -> "cpu_aim" -> "settle" ->
-        # "player" ...; two players: "player" (black) -> "settle" -> "player" (white) -> "settle" ...
+        # "player" ...; two players: "player" (black) -> "settle" -> "player" (white) -> "settle" ...;
+        # network: "player" -> "settle" on this PC's turns, "remote" on the other player's.
         # Either way until one side has no stones left ("over").
         self.turn = PLAYER_SIDE
-        self.phase = "player"
+        self.phase = "player" if self.turn == self.my_side else "remote"
+        self.pending_settle = None
         self.phase_start = time.perf_counter()
         self.planner: CpuPlanner | None = None
         self.cpu_shot: Shot | None = None
@@ -605,10 +618,17 @@ class MainScreen:
             for side, row in (("백돌", center_row - offset), ("흑돌", center_row + offset)):
                 for column in columns:
                     self.stones.add_stone(side, grid_intersection(column, row))
+        if self.network is not None:
+            self._show_view(self.my_side)  # white sits across the board
 
     def handle_event(self, event: pygame.event.Event) -> None:
         if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
-            self.reset_stones()
+            if self.network is None:
+                self.reset_stones()
+            elif self.phase == "over" and self.network_note is None:
+                # Mid-match the two boards would part ways, so a network rematch waits for the end.
+                self.network.client.send({"type": "restart"})
+                self.reset_stones()
 
     def _toggle_beginner(self, now: float) -> None:
         self.beginner = not self.beginner
@@ -650,6 +670,8 @@ class MainScreen:
             self._check_power_impact(hit, flick.power)
             if hit is not None and flick.power >= SPEED_TRAIL_MIN_POWER:
                 self._start_speed_trail(hit, now)
+            if self.network is not None and hit is not None:
+                self._send_shot(hit, flick.power)
             if self.turn_based and hit is not None:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
@@ -840,6 +862,92 @@ class MainScreen:
         layer = pygame.transform.rotozoom(layer, degrees, scale)
         screen.blit(layer, layer.get_rect(center=center))
 
+    # --- network match --------------------------------------------------------------------------
+
+    def _to_upright(self, point, direction: bool = False) -> list[float]:
+        """Board pixels as shown (or a `direction` vector) -> the same on the upright board, the
+        frame both players share. Undoes each left quarter turn with a right one."""
+        x, y = float(point[0]), float(point[1])
+        for _ in range(self.quarter_turns):
+            x, y = (-y, x) if direction else (BOARD_SIZE - y, x)
+        return [x, y]
+
+    def _from_upright(self, point, direction: bool = False) -> np.ndarray:
+        """The inverse of _to_upright: upright board -> board as shown here."""
+        x, y = float(point[0]), float(point[1])
+        for _ in range(self.quarter_turns):
+            x, y = (y, -x) if direction else (y, BOARD_SIZE - x)
+        return np.array([x, y])
+
+    def _send_shot(self, hit: Hit, power: float) -> None:
+        self.network.client.send({
+            "type": "shot",
+            "stone": hit.stone.number,
+            "contact": self._to_upright(hit.contact),
+            "velocity": self._to_upright(hit.velocity, direction=True),
+            "power": power,
+        })
+
+    def _send_settle(self) -> None:
+        """Where this player's shot left every stone: the other board takes these positions."""
+        stones = [
+            [stone.number, stone.color, *self._to_upright(stone.position)]
+            for stone in self.stones.stones if stone.on_board
+        ]
+        self.network.client.send({"type": "settle", "stones": stones})
+
+    def _poll_network(self, now: float) -> None:
+        for message in self.network.client.poll():
+            kind = message.get("type")
+            try:
+                if kind == "shot" and self.phase == "remote" and self.pending_settle is None:
+                    self._apply_remote_shot(message, now)
+                elif kind == "settle" and self.phase == "remote":
+                    self.pending_settle = (now, list(message["stones"]))
+                elif kind == "restart" and self.phase == "over" and self.network_note is None:
+                    self.reset_stones()
+                elif kind in ("peer_left", "disconnected") and self.network_note is None:
+                    self.network_note = "상대가 나갔습니다" if kind == "peer_left" else "서버와 연결이 끊겼습니다"
+                    if self.phase != "over":
+                        self._set_phase("over")
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue  # a malformed message; the next settle puts the boards back in step
+
+    def _apply_remote_shot(self, message: dict, now: float) -> None:
+        number = int(message["stone"])
+        stone = next((s for s in self.stones.stones if s.number == number and s.on_board), None)
+        if stone is None:
+            return
+        velocity = self._from_upright(message["velocity"], direction=True)
+        contact = self._from_upright(message["contact"])
+        power = float(message["power"])
+        stone.body.velocity = type(stone.body.velocity)(*velocity)
+        hit = Hit(stone, contact, velocity)
+        self.flick_effects.append((now, power, [], hit, SIDE_HAND_COLORS[self.turn][0]))
+        self._check_power_impact(hit, power)
+        if power >= SPEED_TRAIL_MIN_POWER:
+            self._start_speed_trail(hit, now)
+
+    def _apply_settle(self, stones: list) -> None:
+        """Rebuilds the board from the shooter's final positions."""
+        self.stones.clear()
+        self.speed_trails = []
+        for number, color, x, y in stones:
+            self.stones.add_stone(str(color), tuple(self._from_upright((x, y))), int(number))
+
+    def _draw_network_note(self, screen: pygame.Surface) -> None:
+        """Why the match stopped, over the board, until the player goes back to the menu."""
+        if self.network_note is None or self.result is not None:
+            return
+        text = self.note_font.render(self.network_note, True, TURN_TEXT_COLOR)
+        hint = self.badge_font.render("ESC: 메뉴로", True, (205, 168, 121))
+        box = text.get_rect(center=self.board_rect.center).inflate(80, 110)
+        note = pygame.Surface(box.size, pygame.SRCALPHA)
+        pygame.draw.rect(note, (23, 11, 5, 215), note.get_rect(), border_radius=20)
+        note.blit(text, text.get_rect(center=(box.width // 2, box.height // 2 - 20)))
+        note.blit(hint, hint.get_rect(center=(box.width // 2, box.height - 32)))
+        screen.blit(note, box)
+
     # --- turns ----------------------------------------------------------------------------------
 
     def _set_phase(self, phase: str) -> None:
@@ -852,6 +960,14 @@ class MainScreen:
             if not self.stones.settled:
                 self.phase_start = now  # wait TURN_PAUSE after the last stone stops
             elif elapsed >= TURN_PAUSE:
+                if self.network is not None:
+                    self._send_settle()
+                self._end_turn()
+        elif self.phase == "remote" and self.pending_settle is not None:
+            received, stones = self.pending_settle
+            if self.stones.settled or now - received >= SETTLE_GRACE:
+                self.pending_settle = None
+                self._apply_settle(stones)
                 self._end_turn()
         elif self.phase == "cpu_think":
             if self.planner is None:
@@ -873,7 +989,12 @@ class MainScreen:
         if black == 0 or white == 0:
             self.winner = None if black == white else (PLAYER_SIDE if black else CPU_SIDE)
             counts = {PLAYER_SIDE: black, CPU_SIDE: white}
-            if self.two_player:
+            if self.network is not None:
+                outcome = DRAW if self.winner is None else VICTORY if self.winner == self.my_side else DEFEAT
+                self.result = ResultScreen(
+                    outcome, SCREEN_SIZE, KOREAN_FONTS, counts, self.stone_images, opponent="상대"
+                )
+            elif self.two_player:
                 outcome = DRAW if self.winner is None else VICTORY
                 self.result = ResultScreen(
                     outcome, SCREEN_SIZE, KOREAN_FONTS, counts, self.stone_images, winner=self.winner
@@ -886,7 +1007,9 @@ class MainScreen:
             self._set_phase("over")
             return
         self.turn = CPU_SIDE if self.turn == PLAYER_SIDE else PLAYER_SIDE
-        if self.two_player:
+        if self.network is not None:
+            self._set_phase("player" if self.turn == self.my_side else "remote")
+        elif self.two_player:
             self._show_view(self.turn)
             self.pose_cleaner.reset()  # the other player's hand
             self._set_phase("player")
@@ -895,6 +1018,8 @@ class MainScreen:
 
     def _hand_colors(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
         """(skeleton/arrow/text color, sleeve color) of the hand now playing."""
+        if self.network is not None:
+            return SIDE_HAND_COLORS[self.my_side]  # the only hand at this camera
         return SIDE_HAND_COLORS[self.turn] if self.two_player else (HAND_COLOR, HAND_SLEEVE_COLOR)
 
     # --- drawing --------------------------------------------------------------------------------
@@ -1063,8 +1188,16 @@ class MainScreen:
         if not self.turn_based:
             return
         color = TURN_TEXT_COLOR
-        if self.phase == "over":
+        if self.network_note is not None:
+            message = self.network_note
+        elif self.phase == "over":
             message = "게임 종료"
+        elif self.network is not None:
+            color = SIDE_HAND_COLORS[self.turn][0]
+            if self.turn != self.my_side:
+                message = f"상대 차례 ({self.turn})"
+            else:
+                message = f"내 차례 ({self.turn})" if self.phase == "player" else "돌이 멈추길 기다리는 중..."
         elif self.two_player:
             message = f"{self.turn} 차례" if self.phase == "player" else "돌이 멈추길 기다리는 중..."
             color = self._hand_colors()[0]
@@ -1141,6 +1274,8 @@ class MainScreen:
             self._apply_flicks(flicks, now)
         self.stones.update(dt)
         self._update_power_impacts(now)
+        if self.network is not None:
+            self._poll_network(now)
         if self.turn_based:
             self._update_turn(now)
 
@@ -1162,6 +1297,7 @@ class MainScreen:
         self._update_pointer(hand, now)
         self._draw_flicks(screen, now)
         self._draw_beginner_note(screen, now)
+        self._draw_network_note(screen)
         self._draw_pointer(screen, now)
         panel_bottom = self.webcam_panel.draw(screen, self._hand_colors()[0])
         self._draw_status(screen, panel_bottom + 16)
@@ -1173,5 +1309,7 @@ class MainScreen:
     def close(self) -> None:
         if self.result is not None:
             self.result.close()
+        if self.network is not None:
+            self.network.client.close()  # the other player is told this one left
         self.tracker.close()
         self.webcam.close()

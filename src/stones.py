@@ -65,6 +65,7 @@ class Stone:
     body: pymunk.Body | CircleBody
     shape: pymunk.Circle | None = None
     falling: float | None = None  # seconds since it went over the edge
+    number: int = 0  # never changes, so two players' boards can name the same stone
 
     @property
     def position(self) -> np.ndarray:
@@ -99,10 +100,15 @@ class StoneBoard:
         self.stones: list[Stone] = []
         self.collisions: list[Collision] = []  # stone-on-stone hits since the last pop_collisions()
         self._accumulator = 0.0
+        self._next_number = 0
 
-    def add_stone(self, color: str, position: tuple[float, float]) -> Stone:
+    def add_stone(self, color: str, position: tuple[float, float], number: int | None = None) -> Stone:
+        """Adds a resting stone; it is numbered in order unless `number` is given."""
+        if number is None:
+            number = self._next_number
+        self._next_number = max(self._next_number, number + 1)
         if self.space is None:
-            stone = Stone(color, CircleBody(Vector2(position), Vector2()))
+            stone = Stone(color, CircleBody(Vector2(position), Vector2()), number=number)
         else:
             body = pymunk.Body(STONE_MASS_KG, pymunk.moment_for_circle(STONE_MASS_KG, 0, self.radius))
             body.position = position
@@ -110,7 +116,7 @@ class StoneBoard:
             shape.elasticity = STONE_ELASTICITY
             shape.friction = 0.0  # no spin transfer between stones
             self.space.add(body, shape)
-            stone = Stone(color, body, shape)
+            stone = Stone(color, body, shape, number=number)
         self.stones.append(stone)
         return stone
 
@@ -121,6 +127,7 @@ class StoneBoard:
                     self.space.remove(stone.body, stone.shape)
         self.stones = []
         self.collisions = []
+        self._next_number = 0
 
     def pop_collisions(self) -> list[Collision]:
         collisions, self.collisions = self.collisions, []

@@ -1,10 +1,11 @@
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pygame
 
-from main_screen import SCREEN_SIZE
+from main_screen import NETWORK_MODE, SCREEN_SIZE
 
 
 TITLE_DELAY_MS = 1000
@@ -12,10 +13,21 @@ TITLE_FADE_MS = 230
 ART_SIZE = (1672, 941)
 START_BUTTON_AREA = pygame.Rect(612, 615, 449, 133)
 BUTTON_LABEL_AREA = pygame.Rect(692, 641, 288, 84)
-MATCH_MODES = ("1인 대전", "2인 대전", "2인 대전(네트워크)")
+MATCH_MODES = ("1인 대전", "2인 대전", NETWORK_MODE)
 STONE_COUNTS = tuple(range(7, 13))
 DIFFICULTY_MODE = "1인 대전"  # the only mode played against the computer
 DIFFICULTIES = ("하", "중", "상")
+# Network match: the host opens a room and picks the stone count; the guest joins with its code.
+HOST_ROLE, JOIN_ROLE = "방 만들기", "방 참가"
+NETWORK_ROLES = (HOST_ROLE, JOIN_ROLE)
+
+
+@dataclass(frozen=True)
+class MatchChoice:
+    mode: str
+    stone_count: int | None  # None when joining a network room: the host picks it
+    difficulty: str | None = None  # one-player matches only
+    host: bool = False  # network matches: True opens a room, False joins one
 CONFIRM_KEYS = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
 LABEL_COLOR = (251, 250, 249)
 LABEL_OUTLINE_COLOR = (34, 18, 12)
@@ -161,6 +173,7 @@ class TitleScreen:
         self.choosing_mode = False
         self.selected_mode: str | None = None
         self.selected_count: int | None = None  # set while choosing the difficulty
+        self.network_role: str | None = None  # set while a network host chooses the stone count
         self.focused_button = 0
         font = pygame.font.SysFont("malgungothic,notosanscjkkr,applegothic", 38, bold=True)
         self.mode_labels = [make_mode_label(font, mode) for mode in MATCH_MODES]
@@ -182,6 +195,10 @@ class TitleScreen:
         self.difficulty_heading = make_mode_label(font, "난이도 선택")
         self.difficulty_labels = [make_mode_label(font, level) for level in DIFFICULTIES]
         self.difficulty_buttons = [count_button.move(0, y_offset) for y_offset in (-12, 80, 172)]
+
+        self.role_heading = make_mode_label(font, "네트워크 대전")
+        self.role_labels = [make_mode_label(font, role) for role in NETWORK_ROLES]
+        self.role_buttons = self.difficulty_buttons[:len(NETWORK_ROLES)]
         self.started_at = pygame.time.get_ticks()
 
     def controls_visible(self) -> bool:
@@ -202,12 +219,17 @@ class TitleScreen:
         """Buttons, labels and heading of the current menu step."""
         if self.selected_mode is None:
             return self.mode_buttons, self.mode_labels, None
+        if self._choosing_role():
+            return self.role_buttons, self.role_labels, self.role_heading
         if self.selected_count is None:
             return self.count_buttons, self.count_labels, self.count_heading
         return self.difficulty_buttons, self.difficulty_labels, self.difficulty_heading
 
-    def handle_event(self, event: pygame.event.Event) -> tuple[str, int, str | None] | None:
-        """Returns (mode, stone count, difficulty or None) once the last menu step is chosen."""
+    def _choosing_role(self) -> bool:
+        return self.selected_mode == NETWORK_MODE and self.network_role is None
+
+    def handle_event(self, event: pygame.event.Event) -> MatchChoice | None:
+        """Returns the chosen match once the last menu step is chosen."""
         if not self.choosing_mode:
             if self.start_requested(event):
                 self.choosing_mode = True
@@ -216,6 +238,7 @@ class TitleScreen:
 
         buttons = self._menu()[0]
         choosing_difficulty = self.selected_count is not None
+        choosing_role = self._choosing_role()
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 if self.selected_mode is None:
@@ -223,6 +246,9 @@ class TitleScreen:
                 elif choosing_difficulty:
                     self.focused_button = STONE_COUNTS.index(self.selected_count)
                     self.selected_count = None
+                elif self.network_role is not None:
+                    self.focused_button = NETWORK_ROLES.index(self.network_role)
+                    self.network_role = None
                 else:
                     self.focused_button = MATCH_MODES.index(self.selected_mode)
                     self.selected_mode = None
@@ -231,8 +257,8 @@ class TitleScreen:
                 step = -1 if event.key == pygame.K_LEFT else 1
                 self.focused_button = (self.focused_button + step) % len(buttons)
             elif self.selected_mode is not None and event.key in (pygame.K_UP, pygame.K_DOWN):
-                # The count grid has two columns; the difficulty buttons are a single column.
-                step = 1 if choosing_difficulty else 2
+                # The count grid has two columns; the other menus are a single column.
+                step = 1 if choosing_difficulty or choosing_role else 2
                 step = -step if event.key == pygame.K_UP else step
                 self.focused_button = (self.focused_button + step) % len(buttons)
             if event.key not in CONFIRM_KEYS:
@@ -251,14 +277,20 @@ class TitleScreen:
             self.selected_mode = MATCH_MODES[self.focused_button]
             self.focused_button = 0
             return None
+        if choosing_role:
+            if NETWORK_ROLES[self.focused_button] == JOIN_ROLE:
+                return MatchChoice(NETWORK_MODE, None, host=False)
+            self.network_role = HOST_ROLE
+            self.focused_button = 0
+            return None
         if choosing_difficulty:
-            return self.selected_mode, self.selected_count, DIFFICULTIES[self.focused_button]
+            return MatchChoice(self.selected_mode, self.selected_count, DIFFICULTIES[self.focused_button])
         count = STONE_COUNTS[self.focused_button]
         if self.selected_mode == DIFFICULTY_MODE:
             self.selected_count = count
             self.focused_button = DIFFICULTIES.index("중")
             return None
-        return self.selected_mode, count, None
+        return MatchChoice(self.selected_mode, count, host=self.selected_mode == NETWORK_MODE)
 
     def draw(self, screen: pygame.Surface) -> None:
         screen.blit(self.background, (0, 0))
