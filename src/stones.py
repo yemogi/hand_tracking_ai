@@ -82,13 +82,22 @@ class Hit:
     velocity: np.ndarray  # stone velocity right after the hit (px/s)
 
 
+@dataclass
+class Collision:
+    point: np.ndarray  # where two stones met (board pixels)
+    direction: np.ndarray  # velocity of the faster of the two going in (px/s)
+
+
 class StoneBoard:
     def __init__(self, size: tuple[int, int], stone_diameter_px: float) -> None:
         self.size = size
         self.px_per_m = stone_diameter_px / STONE_DIAMETER_M
         self.radius = stone_diameter_px / 2
         self.space = pymunk.Space() if pymunk is not None else None
+        if self.space is not None:
+            self.space.on_collision(begin=self._on_collision_begin)
         self.stones: list[Stone] = []
+        self.collisions: list[Collision] = []  # stone-on-stone hits since the last pop_collisions()
         self._accumulator = 0.0
 
     def add_stone(self, color: str, position: tuple[float, float]) -> Stone:
@@ -111,6 +120,24 @@ class StoneBoard:
                 if stone.on_board:
                     self.space.remove(stone.body, stone.shape)
         self.stones = []
+        self.collisions = []
+
+    def pop_collisions(self) -> list[Collision]:
+        collisions, self.collisions = self.collisions, []
+        return collisions
+
+    def _record_collision(self, a, b, normal) -> None:
+        """Notes a hit between bodies `a` and `b` (`normal` points from a to b) if they close in."""
+        va, vb = np.array(a.velocity, dtype=float), np.array(b.velocity, dtype=float)
+        if float((va - vb) @ np.array(normal, dtype=float)) <= STOP_SPEED_M * self.px_per_m:
+            return  # resting contact, not a hit
+        point = (np.array(a.position, dtype=float) + np.array(b.position, dtype=float)) / 2
+        faster = va if va @ va >= vb @ vb else vb
+        self.collisions.append(Collision(point, faster))
+
+    def _on_collision_begin(self, arbiter, _space, _data) -> None:
+        first, second = arbiter.shapes
+        self._record_collision(first.body, second.body, arbiter.normal)
 
     def rotate_left(self) -> None:
         """Turns the board a quarter turn counterclockwise (as seen on screen), stones and all."""
@@ -280,6 +307,7 @@ class StoneBoard:
             # Both stones have equal mass and no spin transfer.
             approach = (a.velocity - b.velocity).dot(normal)
             if approach > 0:
+                self._record_collision(a, b, normal)
                 impulse = normal * ((1 + STONE_ELASTICITY**2) * approach / 2)
                 a.velocity -= impulse
                 b.velocity += impulse
