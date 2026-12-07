@@ -20,7 +20,9 @@ from websockets.sync.client import ClientConnection, connect
 
 SERVER_URL = os.environ.get("ALKKAGI_SERVER", "ws://localhost:8765")
 PROTOCOL_VERSION = 1  # bumped when game messages change; both players must match
-CONNECT_TIMEOUT = 5.0  # seconds
+# The free cloud server sleeps after 15 idle minutes and takes about a minute to wake up.
+CONNECT_TIMEOUT = 90.0  # seconds
+SLOW_CONNECT = 5.0  # seconds before the lobby says the server may be waking up
 
 
 class RelayClient:
