@@ -88,6 +88,7 @@ CHARGED_COLOR = (255, 80, 80)
 IGNORED_HAND_COLOR = (150, 150, 150)  # hands other than the active one, webcam panel only
 FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
 POWER_IMPACT_TIME = 0.75
+POWER_IMPACT_THRESHOLD = 0.90
 POWER_IMPACT_SIZE = 151  # about 4 cm at 96 dpi in the logical game window
 POWER_FLASH_TIME = 0.22
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
@@ -607,7 +608,7 @@ class MainScreen:
         """Radius of the drawn fingertip in board pixels."""
         return FINGERS[finger][1][-1] * HAND_SIZE
 
-    def _apply_flicks(self, flicks: list[Flick]) -> None:
+    def _apply_flicks(self, flicks: list[Flick], now: float) -> None:
         if self.turn_based and self.phase != "player":
             return  # not the player's turn: the hand is still drawn but can't hit anything
         for flick in flicks:
@@ -617,6 +618,8 @@ class MainScreen:
             hit = self.stones.flick(path, self._tip_radius(flick.finger), flick.power, flick.finger, colors)
             self.last_hit = (flick, hit)
             self.flick_effects.append((flick.timestamp, flick.power, path, hit, self._hand_colors()[0]))
+            if hit is not None and flick.power >= POWER_IMPACT_THRESHOLD:
+                self._start_power_impact(hit, now)
             if self.turn_based and hit is not None:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
@@ -1089,7 +1092,7 @@ class MainScreen:
         self._update_rotation(now)
         flicks = self.tracker.pop_flicks()
         if self.rotation_start is None:  # flicks while the board turns hit nothing
-            self._apply_flicks(flicks)
+            self._apply_flicks(flicks, now)
         self._update_power_impacts(dt, now)
         if self.turn_based:
             self._update_turn(now)
