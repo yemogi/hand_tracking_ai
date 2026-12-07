@@ -11,6 +11,7 @@ hidden behind the thumb and MediaPipe tracks it too poorly to tell a flick from 
 The flick's direction and power come from how far and how fast that tip moved.
 """
 
+import json
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -49,16 +50,30 @@ CHARGE_TIME = 0.12  # seconds the tips must be held together before a release co
 # opened finger only ends up 0.6-0.9 hand sizes from the thumb tip, and less on screen when it snaps
 # toward the camera.
 RELEASE_DISTANCE = 0.65
+# A gentle flick snaps the finger out only ~4 cm and stops short of RELEASE_DISTANCE (the tips end up
+# 0.55-0.62 apart), so a release also counts once the tip has moved RELEASE_TRAVEL_M away from where it
+# was held and then stopped: its last step is under SNAP_STOP_RATIO of its biggest one.
+RELEASE_TRAVEL_M = 0.025
+SNAP_STOP_RATIO = 0.3
 RELEASE_WINDOW = 0.3  # seconds allowed between the last held frame and the released frame
 # Flick speed is the flicking tip's peak speed relative to the palm, in real-world m/s
 # (from MediaPipe's metric world landmarks, so it doesn't depend on camera distance).
-# The camera (30-60 fps) only catches a flick in one or two frames, so the measured speed is far
-# below the real fingertip speed and squeezed into a narrow range. Power is read on that measured scale.
+# The camera (30 fps) catches a snap in a single frame, so the measured speed is really how far the tip
+# got in one frame: far below the real fingertip speed and squeezed into a narrow range. Power is read
+# on that measured scale. Measured at 30 fps (logs/flicks.jsonl): gentle flicks 1.15-1.3 m/s (~4 cm per
+# frame), medium 1.4-1.75, hard 1.5-1.95 (5-6.5 cm per frame).
 # Tune ZERO_POWER_SPEED and FULL_POWER_SPEED from the speeds the status panel lists after each flick:
 #   ZERO_POWER_SPEED ~ what your gentlest flick measures, FULL_POWER_SPEED ~ what your hardest measures.
 MIN_FLICK_SPEED = 0.25  # m/s measured; slower releases are not flicks at all
-ZERO_POWER_SPEED = 0.5  # m/s measured; this slow or slower is the weakest hit
-FULL_POWER_SPEED = 1.4  # m/s measured; this fast or faster is full power
+ZERO_POWER_SPEED = 1.05  # m/s measured; this slow or slower is the weakest hit
+FULL_POWER_SPEED = 1.8  # m/s measured; this fast or faster is full power
+# Speed alone overlaps between flick strengths (a gentle flick that still opens the finger all the way
+# reads like a hard one), but how far the snap throws the finger open separates them well: the largest
+# tip separation (hand sizes) during the release was 0.61-0.67 for gentle flicks, 0.73-0.92 for medium
+# and 0.97-1.14 for hard ones. Power blends the two, mostly the opening.
+ZERO_POWER_OPENING = 0.62  # hand sizes; this little or less is the weakest hit
+FULL_POWER_OPENING = 1.0  # hand sizes; this much or more is full power
+OPENING_WEIGHT = 0.7  # share of the power from the opening; the rest comes from the speed
 POWER_CURVE = 1.0  # > 1 keeps soft flicks softer, < 1 makes medium flicks stronger
 THUMB_FLICK_RATIO = 1.5  # the thumb must move this many times faster than the finger to count as a thumb flick
 PALM_LENGTH_M = 0.095  # wrist to middle knuckle; converts pixels to meters when world landmarks are missing
@@ -80,6 +95,9 @@ PALM_SPEED_SPAN = 0.07  # seconds; palm speed is measured over at least this lon
                         # between two close frames doesn't read as fast movement
 MAX_FRAME_GAP = 0.12  # seconds; a longer tracking dropout (common during fast moves) cancels the charge
 REJECTION_SHOW_TIME = 2.0  # seconds a rejected-flick reason stays available for the status panel
+# Every release of a thumb-finger contact (counted or not) is appended here as one JSON line, with
+# the per-frame movement behind its speed, so power can be tuned from real flicks.
+FLICK_LOG = Path(__file__).resolve().parent.parent / "logs" / "flicks.jsonl"
 
 # Slap: the open right hand swings fast toward the player's left, like slapping someone's cheek.
 # It rotates the board. The camera image is mirrored, so the player's left is smaller x.
@@ -189,7 +207,8 @@ class Flick:
     origin: np.ndarray  # flicking tip position (frame pixels) right before the release
     direction: np.ndarray  # unit vector in frame pixel space
     speed: float  # peak speed of the flicking tip relative to the palm, m/s
-    power: float  # 0.0 - 1.0 from the measured speed (MIN_FLICK_SPEED to FULL_POWER_SPEED); drives the hit
+    opening: float  # largest finger-thumb separation during the release, hand sizes
+    power: float  # 0.0 - 1.0 from the opening and the speed (see OPENING_WEIGHT); drives the hit
     frame_size: tuple[int, int]
     timestamp: float
     held_hand: Hand  # the hand on the last frame the tips were held together
@@ -254,12 +273,49 @@ def _palm_speed(history: list[tuple[float, np.ndarray, float]], since: float) ->
     return peak
 
 
-def _peak_speed(trail: list[tuple[float, Hand]], landmark: int) -> float:
-    """Fastest frame-to-frame speed (m/s) of a landmark relative to the palm along the trail."""
+def log_flick_event(record: dict) -> None:
+    """Appends one record to FLICK_LOG; logging problems never stop the game."""
+    try:
+        FLICK_LOG.parent.mkdir(exist_ok=True)
+        with FLICK_LOG.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _trail_record(trail: list[tuple[float, Hand]], tip: int) -> dict:
+    """Per-frame details of a release for the flick log."""
+    return {
+        "dt_ms": [round((t1 - t0) * 1000, 1) for (t0, _), (t1, _) in zip(trail, trail[1:])],
+        "tip_step_mm": [round(h1.metric_motion_from(h0, tip) * 1000, 1) for (_, h0), (_, h1) in zip(trail, trail[1:])],
+        "thumb_step_mm": [
+            round(h1.metric_motion_from(h0, THUMB_TIP) * 1000, 1) for (_, h0), (_, h1) in zip(trail, trail[1:])
+        ],
+        "separation": [round(h.separation(tip), 2) for _, h in trail],
+    }
+
+
+def _peak_speed(trail: list[tuple[float, Hand]], landmark: int, frame_time: float | None = None) -> float:
+    """Fastest frame-to-frame speed (m/s) of a landmark relative to the palm along the trail.
+
+    A snap is over within one camera frame, so when tracking skipped a frame the tip still made the
+    whole move in one frame's time, not two: steps are timed at most `frame_time` (when given)."""
     peak = 0.0
     for (t0, h0), (t1, h1) in zip(trail, trail[1:]):
-        peak = max(peak, h1.metric_motion_from(h0, landmark) / max(t1 - t0, 1e-3))
+        dt = t1 - t0 if frame_time is None else min(t1 - t0, frame_time)
+        peak = max(peak, h1.metric_motion_from(h0, landmark) / max(dt, 1e-3))
     return peak
+
+
+def _snapped_and_stopped(trail: list[tuple[float, Hand]], landmark: int) -> bool:
+    """True once a tip has moved RELEASE_TRAVEL_M from its held position and then come to a stop."""
+    if len(trail) < 3:
+        return False
+    held, now = trail[0][1], trail[-1][1]
+    if now.metric_motion_from(held, landmark) < RELEASE_TRAVEL_M:
+        return False
+    steps = [h1.metric_motion_from(h0, landmark) for (_, h0), (_, h1) in zip(trail, trail[1:])]
+    return steps[-1] < SNAP_STOP_RATIO * max(steps)
 
 
 @dataclass
@@ -277,8 +333,20 @@ class FlickDetector:
     def is_charged(self) -> bool:
         return any(state.charged for state in self.pairs.values())
 
-    def _reject(self, now: float, reason: str) -> None:
+    @property
+    def frame_time(self) -> float | None:
+        """Typical time between tracked frames, from the recent palm history."""
+        times = [entry[0] for entry in self.palm_history]
+        if len(times) < 4:
+            return None
+        return float(np.median(np.diff(times)))
+
+    def _reject(self, now: float, reason: str, trail: list[tuple[float, Hand]] | None = None, tip: int = INDEX_TIP) -> None:
         self.rejection = (now, reason)
+        record = {"time": round(now, 3), "result": "rejected", "reason": reason}
+        if trail:
+            record.update(_trail_record(trail, tip))
+        log_flick_event(record)
 
     def _cancel_charges(self, now: float, reason: str) -> None:
         for state in self.pairs.values():
@@ -319,17 +387,24 @@ class FlickDetector:
                 continue
             if now - state.last_held_time > RELEASE_WINDOW:
                 if state.charged:
-                    self._reject(now, f"{name}: opened too slowly")
+                    self._reject(now, f"{name}: opened too slowly", state.trail + [(now, hand)], tip)
                 state.held_since = None  # opened too slowly: not a flick
                 continue
             state.trail.append((now, hand))
-            if distance < RELEASE_DISTANCE:
+            stopped = any(_snapped_and_stopped(state.trail, landmark) for landmark in (tip, THUMB_TIP))
+            if distance < RELEASE_DISTANCE and not stopped:
                 continue  # still between held and released; wait for the next frame
 
             was_charged = state.charged
             trail = state.trail
+            held_for = state.last_held_time - state.held_since
             state.held_since = None
             if not was_charged:
+                log_flick_event({
+                    "time": round(now, 3), "result": "ignored",
+                    "reason": f"{name}: not charged (held {held_for:.2f} s)",
+                    **_trail_record(trail, tip),
+                })
                 continue
             if now < self.cooldown_until:
                 self._reject(now, f"{name}: too soon after the last flick")
@@ -338,23 +413,32 @@ class FlickDetector:
 
             # Which digit snapped away: the finger (forward flick) or the thumb (thumb flick)? The thumb
             # also springs back when a finger snaps off it, so it has to be clearly faster to count.
-            if _peak_speed(trail, THUMB_TIP) > THUMB_FLICK_RATIO * _peak_speed(trail, tip):
+            frame_time = self.frame_time
+            if _peak_speed(trail, THUMB_TIP, frame_time) > THUMB_FLICK_RATIO * _peak_speed(trail, tip, frame_time):
                 digit, digit_tip = "thumb", THUMB_TIP
             else:
                 digit, digit_tip = name, tip
             movement = _strike_direction(state.held, trail, digit_tip)
 
             length = float(np.linalg.norm(movement))
-            speed = _peak_speed(trail, digit_tip)
+            speed = _peak_speed(trail, digit_tip, frame_time)
             if length < 1.0 or speed < MIN_FLICK_SPEED:
-                self._reject(now, f"{name}: too weak ({speed:.2f} m/s)")
+                self._reject(now, f"{name}: too weak ({speed:.2f} m/s)", trail, digit_tip)
                 continue
             palm_speed = _palm_speed(self.palm_history, state.last_held_time - PALM_LOOKBACK)
             if palm_speed > MAX_PALM_SPEED or palm_speed > PALM_SPEED_RATIO * speed:
-                self._reject(now, f"{name}: hand was moving ({palm_speed:.2f} m/s)")
+                self._reject(now, f"{name}: hand was moving ({palm_speed:.2f} m/s)", trail, digit_tip)
                 continue
-            power = float(np.clip((speed - ZERO_POWER_SPEED) / (FULL_POWER_SPEED - ZERO_POWER_SPEED), 0.0, 1.0))
-            power = power**POWER_CURVE
+            opening = max(h.separation(tip) for _, h in trail)
+            speed_power = float(np.clip((speed - ZERO_POWER_SPEED) / (FULL_POWER_SPEED - ZERO_POWER_SPEED), 0.0, 1.0))
+            opening_power = float(
+                np.clip((opening - ZERO_POWER_OPENING) / (FULL_POWER_OPENING - ZERO_POWER_OPENING), 0.0, 1.0)
+            )
+            power = (OPENING_WEIGHT * opening_power + (1 - OPENING_WEIGHT) * speed_power) ** POWER_CURVE
+            log_flick_event({
+                "time": round(now, 3), "result": "flick", "finger": digit, "speed": round(speed, 3),
+                "opening": round(opening, 3), "power": round(power, 3), "palm_speed": round(palm_speed, 3), **_trail_record(trail, digit_tip),
+            })
             candidates.append(
                 Flick(
                     handedness=hand.handedness,
@@ -362,6 +446,7 @@ class FlickDetector:
                     origin=held.points[digit_tip].copy(),
                     direction=movement / length,
                     speed=speed,
+                    opening=opening,
                     power=max(power, 0.0),
                     frame_size=hand.frame_size,
                     timestamp=now,

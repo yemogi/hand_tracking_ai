@@ -529,7 +529,7 @@ class MainScreen:
         self.hand_seen = 0.0
         self.last_hit: tuple[Flick, Hit | None] | None = None
         self.hand_image: tuple | None = None  # (hand, charged, rendered image) of the last frame
-        self.last_time = time.monotonic()
+        self.last_time = time.perf_counter()
 
         # Center the webcam panel in the space to the right of the board.
         panel_center_x = (self.board_rect.right + SCREEN_SIZE[0]) // 2
@@ -545,7 +545,7 @@ class MainScreen:
         # Either way until one side has no stones left ("over").
         self.turn = PLAYER_SIDE
         self.phase = "player"
-        self.phase_start = time.monotonic()
+        self.phase_start = time.perf_counter()
         self.planner: CpuPlanner | None = None
         self.cpu_shot: Shot | None = None
         self.winner: str | None = None
@@ -798,7 +798,7 @@ class MainScreen:
 
     def _set_phase(self, phase: str) -> None:
         self.phase = phase
-        self.phase_start = time.monotonic()
+        self.phase_start = time.perf_counter()
 
     def _update_turn(self, now: float) -> None:
         elapsed = now - self.phase_start
@@ -992,7 +992,7 @@ class MainScreen:
         if self.last_hit is not None:
             flick, hit = self.last_hit
             lines.append(("", WEBCAM_TEXT_COLOR))
-            lines.append((f"Flick! {flick.finger}  {flick.speed:.2f} m/s  power {flick.power:.0%}", hand_color))
+            lines.append((f"Flick! {flick.finger}  {flick.speed:.2f} m/s  open {flick.opening:.2f}  power {flick.power:.0%}", hand_color))
             if hit is None:
                 lines.append(("  missed - the fingertip touched no stone", WEBCAM_TEXT_COLOR))
             else:
@@ -1002,7 +1002,7 @@ class MainScreen:
         if self.tracker.recent_speeds:
             speeds = " ".join(f"{s:.2f}" for s in self.tracker.recent_speeds)
             lines.append((f"  recent m/s: {speeds}", IGNORED_HAND_COLOR))
-        now = time.monotonic()
+        now = time.perf_counter()
         rejection = self.tracker.last_rejection(now)
         if rejection is not None:
             lines.append((f"  not a flick: {rejection}", CHARGED_COLOR))
@@ -1024,7 +1024,7 @@ class MainScreen:
             y += 26
 
     def draw(self, screen: pygame.Surface) -> None:
-        now = time.monotonic()
+        now = time.perf_counter()
         dt, self.last_time = now - self.last_time, now
         if self.tracker.pop_slaps():
             self._request_rotation(now)
