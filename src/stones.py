@@ -65,7 +65,6 @@ class Stone:
     body: pymunk.Body | CircleBody
     shape: pymunk.Circle | None = None
     falling: float | None = None  # seconds since it went over the edge
-    flick_source: Hit | None = None
 
     @property
     def position(self) -> np.ndarray:
@@ -81,8 +80,12 @@ class Hit:
     stone: Stone
     contact: np.ndarray  # where the fingertip met the stone (board pixels)
     velocity: np.ndarray  # stone velocity right after the hit (px/s)
-    opponents_dropped: int = 0
-    impact_shown: bool = False
+
+
+@dataclass
+class Collision:
+    point: np.ndarray  # where two stones met (board pixels)
+    direction: np.ndarray  # velocity of the faster of the two going in (px/s)
 
 
 class StoneBoard:
@@ -91,10 +94,10 @@ class StoneBoard:
         self.px_per_m = stone_diameter_px / STONE_DIAMETER_M
         self.radius = stone_diameter_px / 2
         self.space = pymunk.Space() if pymunk is not None else None
-        self._stones_by_shape: dict[pymunk.Circle, Stone] = {}
         if self.space is not None:
-            self.space.on_collision(pre_solve=self._record_collision)
+            self.space.on_collision(begin=self._on_collision_begin)
         self.stones: list[Stone] = []
+        self.collisions: list[Collision] = []  # stone-on-stone hits since the last pop_collisions()
         self._accumulator = 0.0
 
     def add_stone(self, color: str, position: tuple[float, float]) -> Stone:
@@ -108,7 +111,6 @@ class StoneBoard:
             shape.friction = 0.0  # no spin transfer between stones
             self.space.add(body, shape)
             stone = Stone(color, body, shape)
-            self._stones_by_shape[shape] = stone
         self.stones.append(stone)
         return stone
 
@@ -118,7 +120,24 @@ class StoneBoard:
                 if stone.on_board:
                     self.space.remove(stone.body, stone.shape)
         self.stones = []
-        self._stones_by_shape.clear()
+        self.collisions = []
+
+    def pop_collisions(self) -> list[Collision]:
+        collisions, self.collisions = self.collisions, []
+        return collisions
+
+    def _record_collision(self, a, b, normal) -> None:
+        """Notes a hit between bodies `a` and `b` (`normal` points from a to b) if they close in."""
+        va, vb = np.array(a.velocity, dtype=float), np.array(b.velocity, dtype=float)
+        if float((va - vb) @ np.array(normal, dtype=float)) <= STOP_SPEED_M * self.px_per_m:
+            return  # resting contact, not a hit
+        point = (np.array(a.position, dtype=float) + np.array(b.position, dtype=float)) / 2
+        faster = va if va @ va >= vb @ vb else vb
+        self.collisions.append(Collision(point, faster))
+
+    def _on_collision_begin(self, arbiter, _space, _data) -> None:
+        first, second = arbiter.shapes
+        self._record_collision(first.body, second.body, arbiter.normal)
 
     def rotate_left(self) -> None:
         """Turns the board a quarter turn counterclockwise (as seen on screen), stones and all."""
@@ -164,9 +183,7 @@ class StoneBoard:
         velocity = push * stone_speed_m(power, finger, impact) * self.px_per_m
         body_velocity = stone.body.velocity
         stone.body.velocity = body_velocity + type(body_velocity)(*velocity)
-        hit = Hit(stone, contact, velocity)
-        stone.flick_source = hit
-        return hit
+        return Hit(stone, contact, velocity)
 
     def aim(
         self, path: list[np.ndarray], tip_radius: float, colors: tuple[str, ...] | None = None,
@@ -191,7 +208,6 @@ class StoneBoard:
         direction = direction / max(float(np.linalg.norm(direction)), 1e-9)
         velocity = direction * stone_speed_m(power, finger) * self.px_per_m
         stone.body.velocity = type(stone.body.velocity)(*velocity)
-        stone.flick_source = None
         return Hit(stone, stone.position - direction * self.radius, velocity)
 
     def _first_contact(self, path: list[np.ndarray], tip_radius: float, colors: tuple[str, ...] | None = None):
@@ -250,7 +266,6 @@ class StoneBoard:
             speed = math.hypot(*velocity)
             if speed <= max(deceleration, stop):
                 stone.body.velocity = velocity * 0
-                stone.flick_source = None
             else:
                 stone.body.velocity = velocity * ((speed - deceleration) / speed)
             if self.space is not None:
@@ -268,26 +283,8 @@ class StoneBoard:
                 # The center went past the board edge: the stone tips over and falls off.
                 stone.falling = 0.0
                 if self.space is not None:
-                    del self._stones_by_shape[stone.shape]
                     self.space.remove(stone.body, stone.shape)
         self.stones = [s for s in self.stones if s.falling is None or s.falling < FALL_TIME]
-
-    @staticmethod
-    def _transfer_flick(first: Stone, second: Stone, forward: float, backward: float) -> None:
-        """Credit the collision to the stone moving faster into the contact."""
-        if forward + backward <= 0:
-            return
-        if forward > backward:
-            second.flick_source = first.flick_source
-        elif backward > forward:
-            first.flick_source = second.flick_source
-
-    def _record_collision(self, arbiter: pymunk.Arbiter, _space: pymunk.Space, _data: object) -> None:
-        first, second = (self._stones_by_shape[shape] for shape in arbiter.shapes)
-        normal = arbiter.normal
-        self._transfer_flick(
-            first, second, first.body.velocity.dot(normal), -second.body.velocity.dot(normal)
-        )
 
     def _step_circles(self, stones: list[Stone], dt: float) -> None:
         for stone in stones:
@@ -310,7 +307,7 @@ class StoneBoard:
             # Both stones have equal mass and no spin transfer.
             approach = (a.velocity - b.velocity).dot(normal)
             if approach > 0:
-                self._transfer_flick(first, second, a.velocity.dot(normal), -b.velocity.dot(normal))
+                self._record_collision(a, b, normal)
                 impulse = normal * ((1 + STONE_ELASTICITY**2) * approach / 2)
                 a.velocity -= impulse
                 b.velocity += impulse

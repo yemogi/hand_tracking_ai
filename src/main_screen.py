@@ -6,11 +6,12 @@ import numpy as np
 import pygame
 
 from hand_render import FINGERS, PoseCleaner, fixed_size_pose, render_cartoon_hand
+from impact_effect import PowerImpact
 from hand_tracking import (
     FLICK_FINGERS, HAND_CONNECTIONS, INDEX_CHAIN, INDEX_TIP, SLAP_DISTANCE, THUMB_TIP, WRIST, Flick, Hand,
     HandTracker, is_pointing,
 )
-from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot
+from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
 from webcam import Webcam
@@ -87,8 +88,7 @@ HAND_REACH = 0.35  # knuckles to the hitting fingertip in a flick pose, in hand 
 CHARGED_COLOR = (255, 80, 80)
 IGNORED_HAND_COLOR = (150, 150, 150)  # hands other than the active one, webcam panel only
 FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
-POWER_IMPACT_TIME = 0.75
-POWER_IMPACT_SIZE = 151  # about 4 cm at 96 dpi in the logical game window
+POWER_IMPACT_MIN_POWER = 0.9  # flicks at least this strong (0-1) that knock an opponent off get the burst
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
 FLICK_ARROW_MAX = 380  # arrow length in board pixels at full power
 
@@ -509,7 +509,6 @@ class MainScreen:
         self.stone_images = {side: make_stone(table, crop) for side, crop in STONE_CROPS.items()}
         self.stone_shadow = make_board_stone_shadow()
         self.stones = StoneBoard((BOARD_SIZE, BOARD_SIZE), STONE_DIAMETER_PX)
-        self.power_impact_image = pygame.image.load(assets_dir / "alkkagi-power-impact.png").convert_alpha()
         self.result: ResultScreen | None = None  # the victory/defeat screen once a match is over
         self.reset_stones()
         self.counter_panel = make_counter_panel()
@@ -563,7 +562,8 @@ class MainScreen:
         self.side_views = {PLAYER_SIDE: 0, CPU_SIDE: 2}
         self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
         self.stones.clear()
-        self.power_impacts: list[tuple[float, np.ndarray]] = []
+        self.power_impacts: list[PowerImpact] = []
+        self.power_shot = False  # a power shot is under way and its first collision gets the burst
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
         for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[self.stone_count]):
@@ -614,6 +614,7 @@ class MainScreen:
             hit = self.stones.flick(path, self._tip_radius(flick.finger), flick.power, flick.finger, colors)
             self.last_hit = (flick, hit)
             self.flick_effects.append((flick.timestamp, flick.power, path, hit, self._hand_colors()[0]))
+            self._check_power_impact(hit, flick.power)
             if self.turn_based and hit is not None:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
@@ -823,6 +824,7 @@ class MainScreen:
             shot, self.cpu_shot = self.cpu_shot, None
             hit = self.stones.strike(shot.stone, shot.direction, shot.power)
             self.flick_effects.append((now, shot.power, [], hit, HAND_COLOR))
+            self._check_power_impact(hit, shot.power)
             self._set_phase("settle")
 
     def _end_turn(self) -> None:
@@ -924,45 +926,34 @@ class MainScreen:
             screen.blit(*rendered)
         return hand, points
 
-    def _update_power_impacts(self, dt: float, now: float) -> None:
-        on_board = [stone for stone in self.stones.stones if stone.on_board]
-        self.stones.update(dt)
-        for stone in on_board:
-            hit = stone.flick_source
-            if hit is None or hit.impact_shown or stone.on_board or stone.color == hit.stone.color:
-                continue
-            hit.opponents_dropped += 1
-            if hit.opponents_dropped == 2:
-                self._start_power_impact(hit, now)
+    def _check_power_impact(self, hit: Hit | None, power: float) -> None:
+        """Arms the impact burst for the shot's first stone-on-stone collision if it is a power shot:
+        a flick at POWER_IMPACT_MIN_POWER or more that, simulating the hit ahead, knocks at least
+        one opponent stone off the board."""
+        self.power_shot = False
+        if hit is None or power < POWER_IMPACT_MIN_POWER:
+            return
+        self.stones.pop_collisions()  # only collisions from this shot count
+        stones = [stone for stone in self.stones.stones if stone.on_board]
+        positions = np.array([stone.position for stone in stones], dtype=float)
+        velocities = np.array([stone.body.velocity for stone in stones], dtype=float)
+        final = simulate(positions, velocities, self.stones.radius, self.stones.size, self.stones.px_per_m)
+        fell = np.isnan(final[:, 0])
+        self.power_shot = any(off and stone.color != hit.stone.color for stone, off in zip(stones, fell))
 
-        viewport = pygame.Rect((0, 0), SCREEN_SIZE)
-        for stone in self.stones.stones:
-            hit = stone.flick_source
-            if hit is None or hit.impact_shown or hit.stone is not stone or stone.falling is None:
-                continue
-            progress = min(stone.falling / FALL_TIME, 1.0)
-            size = round(self.stone_images[stone.color].get_width() * (1 - 0.45 * progress))
-            bounds = pygame.Rect(0, 0, size, size)
-            bounds.center = self.board_rect.topleft + stone.position
-            if not viewport.colliderect(bounds):
-                self._start_power_impact(hit, now)
-
-    def _start_power_impact(self, hit: Hit, now: float) -> None:
-        hit.impact_shown = True
-        self.power_impacts.append((now, self.board_rect.topleft + hit.contact))
+    def _update_power_impacts(self, now: float) -> None:
+        collisions = self.stones.pop_collisions()
+        if self.power_shot and collisions:
+            self.power_shot = False
+            first = collisions[0]
+            self.power_impacts.append(PowerImpact(now, self.board_rect.topleft + first.point, first.direction))
+        elif not self.stones.moving:
+            self.power_shot = False  # the shot ended without touching another stone
 
     def _draw_power_impacts(self, screen: pygame.Surface, now: float) -> None:
-        self.power_impacts = [
-            (start, center) for start, center in self.power_impacts if now - start < POWER_IMPACT_TIME
-        ]
-        for start, center in self.power_impacts:
-            progress = (now - start) / POWER_IMPACT_TIME
-            spread = min(progress / 0.48, 1.0)
-            size = round(POWER_IMPACT_SIZE * (1 - 0.65 * (1 - spread) ** 3))
-            opacity = (1 - progress) ** 1.5
-            image = pygame.transform.smoothscale(self.power_impact_image, (size, size))
-            image.set_alpha(round(255 * opacity))
-            screen.blit(image, image.get_rect(center=center))
+        self.power_impacts = [impact for impact in self.power_impacts if not impact.finished(now)]
+        for impact in self.power_impacts:
+            impact.draw(screen, now)
 
     def _draw_flicks(self, screen: pygame.Surface, now: float) -> None:
         self.flick_effects = [e for e in self.flick_effects if now - e[0] < FLICK_EFFECT_TIME]
@@ -1076,7 +1067,8 @@ class MainScreen:
         flicks = self.tracker.pop_flicks()
         if self.rotation_start is None:  # flicks while the board turns hit nothing
             self._apply_flicks(flicks)
-        self._update_power_impacts(dt, now)
+        self.stones.update(dt)
+        self._update_power_impacts(now)
         if self.turn_based:
             self._update_turn(now)
 
