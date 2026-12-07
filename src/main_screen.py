@@ -89,6 +89,7 @@ IGNORED_HAND_COLOR = (150, 150, 150)  # hands other than the active one, webcam 
 FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
 POWER_IMPACT_TIME = 0.75
 POWER_IMPACT_SIZE = 151  # about 4 cm at 96 dpi in the logical game window
+POWER_FLASH_TIME = 0.22
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
 FLICK_ARROW_MAX = 380  # arrow length in board pixels at full power
 
@@ -510,6 +511,8 @@ class MainScreen:
         self.stone_shadow = make_board_stone_shadow()
         self.stones = StoneBoard((BOARD_SIZE, BOARD_SIZE), STONE_DIAMETER_PX)
         self.power_impact_image = pygame.image.load(assets_dir / "alkkagi-power-impact.png").convert_alpha()
+        trail = pygame.image.load(assets_dir / "alkkagi-speed-trail.png").convert_alpha()
+        self.power_trail_image = pygame.transform.smoothscale_by(trail, POWER_IMPACT_SIZE / trail.get_width())
         self.result: ResultScreen | None = None  # the victory/defeat screen once a match is over
         self.reset_stones()
         self.counter_panel = make_counter_panel()
@@ -563,7 +566,7 @@ class MainScreen:
         self.side_views = {PLAYER_SIDE: 0, CPU_SIDE: 2}
         self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
         self.stones.clear()
-        self.power_impacts: list[tuple[float, np.ndarray]] = []
+        self.power_impacts: list[tuple[float, pygame.Vector2, pygame.Vector2]] = []
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
         for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[self.stone_count]):
@@ -949,20 +952,31 @@ class MainScreen:
 
     def _start_power_impact(self, hit: Hit, now: float) -> None:
         hit.impact_shown = True
-        self.power_impacts.append((now, self.board_rect.topleft + hit.contact))
+        center = pygame.Vector2(*(self.board_rect.topleft + hit.contact))
+        direction = pygame.Vector2(*hit.velocity).normalize()
+        self.power_impacts.append((now, center, direction))
 
     def _draw_power_impacts(self, screen: pygame.Surface, now: float) -> None:
         self.power_impacts = [
-            (start, center) for start, center in self.power_impacts if now - start < POWER_IMPACT_TIME
+            impact for impact in self.power_impacts if now - impact[0] < POWER_IMPACT_TIME
         ]
-        for start, center in self.power_impacts:
-            progress = (now - start) / POWER_IMPACT_TIME
-            spread = min(progress / 0.48, 1.0)
-            size = round(POWER_IMPACT_SIZE * (1 - 0.65 * (1 - spread) ** 3))
-            opacity = (1 - progress) ** 1.5
-            image = pygame.transform.smoothscale(self.power_impact_image, (size, size))
-            image.set_alpha(round(255 * opacity))
-            screen.blit(image, image.get_rect(center=center))
+        for start, center, direction in self.power_impacts:
+            age = now - start
+            progress = age / POWER_IMPACT_TIME
+            travel = 1 - (1 - progress) ** 3
+            length = 0.55 + 0.45 * min(progress / 0.26, 1)
+            angle = -pygame.Vector2(1, 0).angle_to(direction)
+            trail = pygame.transform.rotozoom(self.power_trail_image, angle, length)
+            trail.set_alpha(round(255 * (1 - progress) ** 1.4))
+            offset = POWER_IMPACT_SIZE * (0.66 * travel - 0.32 * length)
+            screen.blit(trail, trail.get_rect(center=center + direction * offset))
+
+            if age < POWER_FLASH_TIME:
+                flash_progress = age / POWER_FLASH_TIME
+                size = round(POWER_IMPACT_SIZE * (0.32 + 0.36 * flash_progress))
+                flash = pygame.transform.smoothscale(self.power_impact_image, (size, size))
+                flash.set_alpha(round(255 * (1 - flash_progress) ** 2))
+                screen.blit(flash, flash.get_rect(center=center))
 
     def _draw_flicks(self, screen: pygame.Surface, now: float) -> None:
         self.flick_effects = [e for e in self.flick_effects if now - e[0] < FLICK_EFFECT_TIME]
