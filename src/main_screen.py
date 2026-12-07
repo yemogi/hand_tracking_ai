@@ -1,4 +1,5 @@
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -13,7 +14,7 @@ from hand_tracking import (
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
-from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, StoneBoard
+from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
 from webcam import Webcam
 
 
@@ -89,6 +90,12 @@ CHARGED_COLOR = (255, 80, 80)
 IGNORED_HAND_COLOR = (150, 150, 150)  # hands other than the active one, webcam panel only
 FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
 POWER_IMPACT_MIN_POWER = 0.9  # flicks at least this strong (0-1) that knock an opponent off get the burst
+# Speed trail: a flick at SPEED_TRAIL_MIN_POWER or more flashes where the fingertip struck and leaves a
+# trail behind the struck stone for SPEED_TRAIL_TIME.
+SPEED_TRAIL_TIME = 0.75
+SPEED_TRAIL_MIN_POWER = 0.90
+SPEED_TRAIL_SIZE = 242  # maximum trail width in logical pixels
+SPEED_FLASH_TIME = 0.22
 FLICK_ARROW_MIN = 80  # arrow length in board pixels at zero power
 FLICK_ARROW_MAX = 380  # arrow length in board pixels at full power
 
@@ -226,6 +233,22 @@ def make_counter_panel() -> pygame.Surface:
     pygame.draw.rect(panel, (106, 66, 38), frame.inflate(-10, -10), width=1, border_radius=13)
     pygame.draw.line(panel, (129, 85, 48), (37, 66), (width - 38, 66))
     return panel
+
+
+def load_speed_trail_images(assets_dir: Path) -> dict[str, tuple[pygame.Surface, pygame.Surface]]:
+    """(contact flash, trail) images per stone color: dark ones for black stones, light for white."""
+    flash = pygame.image.load(assets_dir / "alkkagi-power-impact.png").convert_alpha()
+    trail = pygame.image.load(assets_dir / "alkkagi-speed-trail.png").convert_alpha()
+    trail = pygame.transform.smoothscale_by(trail, SPEED_TRAIL_SIZE / trail.get_width())
+    for image in (flash, trail):
+        alpha = pygame.surfarray.pixels_alpha(image)
+        alpha[:] = np.minimum(alpha * 1.25, 255).astype(np.uint8)
+        del alpha
+
+    dark_flash, dark_trail = flash.copy(), trail.copy()
+    for image in (dark_flash, dark_trail):
+        image.fill((30, 27, 25), special_flags=pygame.BLEND_RGB_MULT)
+    return {PLAYER_SIDE: (dark_flash, dark_trail), CPU_SIDE: (flash, trail)}
 
 
 def make_controls_panel(assets_dir: Path) -> pygame.Surface:
@@ -480,6 +503,14 @@ class WebcamPanel:
         return rect.bottom
 
 
+@dataclass
+class SpeedTrail:
+    started_at: float
+    stone: Stone
+    contact: pygame.Vector2  # where the fingertip struck (board pixels)
+    direction: pygame.Vector2
+
+
 class MainScreen:
     def __init__(
         self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None,
@@ -509,6 +540,7 @@ class MainScreen:
         self.stone_images = {side: make_stone(table, crop) for side, crop in STONE_CROPS.items()}
         self.stone_shadow = make_board_stone_shadow()
         self.stones = StoneBoard((BOARD_SIZE, BOARD_SIZE), STONE_DIAMETER_PX)
+        self.speed_trail_images = load_speed_trail_images(assets_dir)
         self.result: ResultScreen | None = None  # the victory/defeat screen once a match is over
         self.reset_stones()
         self.counter_panel = make_counter_panel()
@@ -563,6 +595,7 @@ class MainScreen:
         self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
         self.stones.clear()
         self.power_impacts: list[PowerImpact] = []
+        self.speed_trails: list[SpeedTrail] = []
         self.power_shot = False  # a power shot is under way and its first collision gets the burst
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
@@ -604,7 +637,7 @@ class MainScreen:
         """Radius of the drawn fingertip in board pixels."""
         return FINGERS[finger][1][-1] * HAND_SIZE
 
-    def _apply_flicks(self, flicks: list[Flick]) -> None:
+    def _apply_flicks(self, flicks: list[Flick], now: float) -> None:
         if self.turn_based and self.phase != "player":
             return  # not the player's turn: the hand is still drawn but can't hit anything
         for flick in flicks:
@@ -615,6 +648,8 @@ class MainScreen:
             self.last_hit = (flick, hit)
             self.flick_effects.append((flick.timestamp, flick.power, path, hit, self._hand_colors()[0]))
             self._check_power_impact(hit, flick.power)
+            if hit is not None and flick.power >= SPEED_TRAIL_MIN_POWER:
+                self._start_speed_trail(hit, now)
             if self.turn_based and hit is not None:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
@@ -774,6 +809,11 @@ class MainScreen:
         self.board = pygame.transform.rotate(self.board, 90 * quarters)  # exact, counterclockwise
         for _ in range(quarters):
             self.stones.rotate_left()
+        board_center = pygame.Vector2(BOARD_SIZE / 2, BOARD_SIZE / 2)
+        angle = -90 * quarters
+        for trail in self.speed_trails:
+            trail.contact = board_center + (trail.contact - board_center).rotate(angle)
+            trail.direction.rotate_ip(angle)
         self.quarter_turns = (self.quarter_turns + quarters) % 4
         self.flick_effects = []  # their arrows point the old way
 
@@ -795,6 +835,7 @@ class MainScreen:
         padding = BOARD_LAYER_PADDING
         layer = pygame.Surface((BOARD_SIZE + 2 * padding,) * 2, pygame.SRCALPHA)
         layer.blit(self.board, (padding, padding))
+        self._draw_speed_trails(layer, now, (padding, padding))
         self._draw_stones(layer, (padding, padding))
         layer = pygame.transform.rotozoom(layer, degrees, scale)
         screen.blit(layer, layer.get_rect(center=center))
@@ -950,6 +991,37 @@ class MainScreen:
         elif not self.stones.moving:
             self.power_shot = False  # the shot ended without touching another stone
 
+    def _start_speed_trail(self, hit: Hit, now: float) -> None:
+        self.speed_trails.append(
+            SpeedTrail(now, hit.stone, pygame.Vector2(*hit.contact), pygame.Vector2(*hit.velocity))
+        )
+
+    def _draw_speed_trails(self, screen: pygame.Surface, now: float, origin: tuple[int, int]) -> None:
+        """Draws the speed trails under the stones; `origin` is where the board's top-left corner is."""
+        self.speed_trails = [trail for trail in self.speed_trails if now - trail.started_at < SPEED_TRAIL_TIME]
+        for effect in self.speed_trails:
+            age = now - effect.started_at
+            progress = age / SPEED_TRAIL_TIME
+            velocity = pygame.Vector2(*effect.stone.body.velocity)
+            if velocity:
+                effect.direction = velocity
+            direction = effect.direction.normalize()
+            angle = -pygame.Vector2(1, 0).angle_to(direction)
+            flash_image, trail_image = self.speed_trail_images[effect.stone.color]
+            trail = pygame.transform.rotozoom(trail_image, angle, 1.0)
+            trail.set_alpha(round(255 * (1 - progress) ** 1.15))
+            # The bright end meets the moving stone. The rest of the sprite trails behind it.
+            stone_center = pygame.Vector2(*effect.stone.body.position) + origin
+            trail_center = stone_center - direction * (trail_image.get_width() / 2)
+            screen.blit(trail, trail.get_rect(center=trail_center))
+
+            if age < SPEED_FLASH_TIME:
+                flash_progress = age / SPEED_FLASH_TIME
+                size = round(SPEED_TRAIL_SIZE * (0.32 + 0.36 * flash_progress))
+                flash = pygame.transform.smoothscale(flash_image, (size, size))
+                flash.set_alpha(round(255 * (1 - flash_progress) ** 1.65))
+                screen.blit(flash, flash.get_rect(center=effect.contact + origin))
+
     def _draw_power_impacts(self, screen: pygame.Surface, now: float) -> None:
         self.power_impacts = [impact for impact in self.power_impacts if not impact.finished(now)]
         for impact in self.power_impacts:
@@ -1066,7 +1138,7 @@ class MainScreen:
         self._update_rotation(now)
         flicks = self.tracker.pop_flicks()
         if self.rotation_start is None:  # flicks while the board turns hit nothing
-            self._apply_flicks(flicks)
+            self._apply_flicks(flicks, now)
         self.stones.update(dt)
         self._update_power_impacts(now)
         if self.turn_based:
@@ -1079,6 +1151,7 @@ class MainScreen:
             shadow_center = (self.board_rect.centerx, self.board_rect.centery + BOARD_SHADOW_OFFSET)
             screen.blit(self.shadow, self.shadow.get_rect(center=shadow_center))
             screen.blit(self.board, self.board_rect)
+            self._draw_speed_trails(screen, now, self.board_rect.topleft)
             self._draw_stones(screen, self.board_rect.topleft)
         self._draw_cpu_aim(screen, now)
         self._draw_counters(screen)
