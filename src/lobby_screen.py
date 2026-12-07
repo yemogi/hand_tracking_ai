@@ -8,7 +8,7 @@ Any failure shows "error"; Enter tries again, ESC goes back to the menu.
 import pygame
 
 from main_screen import CPU_SIDE, KOREAN_FONTS, PLAYER_SIDE, SCREEN_SIZE
-from network import PROTOCOL_VERSION, NetworkMatch, RelayClient
+from network import PROTOCOL_VERSION, SLOW_CONNECT, NetworkMatch, RelayClient
 
 
 CODE_DIGITS = 5
@@ -35,6 +35,7 @@ class LobbyScreen:
         self.code = ""
         self.state = ""
         self.error = ""
+        self.connect_started = 0  # ticks when the connection attempt began
         self.panel = pygame.Rect(0, 0, 820, 470)
         self.panel.center = (SCREEN_SIZE[0] // 2, SCREEN_SIZE[1] // 2 + 60)
         self.shade = pygame.Surface(SCREEN_SIZE, pygame.SRCALPHA)
@@ -57,6 +58,7 @@ class LobbyScreen:
         self._close_client()
         self.client = RelayClient(request)
         self.state = "connecting"
+        self.connect_started = pygame.time.get_ticks()
 
     def _fail(self, message: str) -> None:
         if self.state != "error":
@@ -139,6 +141,11 @@ class LobbyScreen:
         surface = font.render(text, True, color)
         screen.blit(surface, surface.get_rect(center=(self.panel.centerx, y)))
 
+    def _draw_waking(self, screen: pygame.Surface, y: int) -> None:
+        """While a connection attempt drags on: the free server may be waking from sleep."""
+        if self.state == "connecting" and pygame.time.get_ticks() - self.connect_started > SLOW_CONNECT * 1000:
+            self._text(screen, "서버가 깨어나는 중일 수 있어요 (최대 1분)", y, self.hint_font, DIM_TEXT_COLOR)
+
     def draw(self, screen: pygame.Surface) -> None:
         screen.blit(self.background, (0, 0))
         screen.blit(self.shade, (0, 0))
@@ -163,6 +170,7 @@ class LobbyScreen:
                 self._text(screen, f"상대를 기다리는 중{dots}", panel.top + 345, self.text_font)
             else:
                 self._text(screen, f"서버에 연결하는 중{dots}", panel.centery - 10, self.text_font)
+                self._draw_waking(screen, panel.centery + 40)
             hint = f"바둑알 {self.stone_count}개 · 방장은 흑돌(선공)     ESC: 메뉴"
         else:
             if self.state == "typing":
@@ -174,5 +182,6 @@ class LobbyScreen:
             else:
                 self._draw_code(screen, panel.top + 140, typing=False)
                 self._text(screen, f"방에 들어가는 중{dots}", panel.top + 330, self.text_font)
+                self._draw_waking(screen, panel.top + 375)
             hint = "참가자는 백돌(후공)     Backspace: 지우기     ESC: 메뉴"
         self._text(screen, hint, panel.bottom - 40, self.hint_font, DIM_TEXT_COLOR)

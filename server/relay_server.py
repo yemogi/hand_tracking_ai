@@ -24,9 +24,11 @@ import logging
 import os
 import secrets
 from dataclasses import dataclass
+from http import HTTPStatus
 
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
+from websockets.http11 import Request, Response
 
 
 HOST = os.environ.get("HOST") or None  # None: every IPv4 and IPv6 address, so "localhost" connects at once
@@ -126,8 +128,16 @@ async def handle(player: ServerConnection) -> None:
             log.info("room %s closed (%d open)", code, len(rooms))
 
 
+def health_check(connection: ServerConnection, request: Request) -> Response | None:
+    """Answers the host's plain HTTP health check on /healthz; every other request goes on to the
+    WebSocket handshake."""
+    if request.path == "/healthz":
+        return connection.respond(HTTPStatus.OK, "OK\n")
+    return None
+
+
 async def main() -> None:
-    async with serve(handle, HOST, PORT, max_size=MAX_MESSAGE_BYTES) as server:
+    async with serve(handle, HOST, PORT, max_size=MAX_MESSAGE_BYTES, process_request=health_check) as server:
         log.info("relay server listening on port %d", PORT)
         await server.serve_forever()
 

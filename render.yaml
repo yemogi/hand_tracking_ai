@@ -1,0 +1,15 @@
+# Render blueprint for the network match relay server (server/relay_server.py).
+# Render: New > Blueprint > pick this repository. Only server/ is built and deployed.
+services:
+  - type: web
+    name: alkkagi-relay
+    runtime: python
+    plan: free
+    rootDir: server
+    buildCommand: pip install -r requirements.txt
+    startCommand: python relay_server.py
+    healthCheckPath: /healthz
+    autoDeploy: true  # with rootDir set, only changes under server/ redeploy
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8

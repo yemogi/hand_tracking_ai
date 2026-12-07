@@ -34,20 +34,20 @@ conda run --name ht_312 python src/main.py
 
 네트워크 대전은 `server/`의 중계 서버를 거쳐 두 PC를 연결합니다. 방장이 "방 만들기"를 하면 5자리 코드가 나오고, 참가자가 "방 참가"에서 그 코드를 입력하면 대전이 시작됩니다. 서로 다른 네트워크에 있어도 됩니다.
 
-개발 중에는 중계 서버를 내 PC에서 띄우고 게임 창 두 개로 테스트합니다.
+게임은 별도 설정 없이 Render에 배포된 중계 서버(`wss://alkkagi-relay.onrender.com`)에 접속합니다. 배포 설정은 [render.yaml](render.yaml)에 있고, `server/` 아래가 바뀌면 자동으로 다시 배포됩니다.
+
+Render 무료 플랜이라 15분 동안 접속이 없으면 서버가 잠듭니다. 그 뒤 처음 방을 만들 때는 서버가 깨어나느라 최대 1분쯤 걸립니다.
+
+서버 코드를 고칠 때는 중계 서버를 내 PC에서 띄우고, 환경 변수 `ALKKAGI_SERVER`로 게임이 그 서버에 접속하게 해서 테스트합니다.
 
 ```powershell
 conda run --name ht_312 python server/relay_server.py
 ```
 
-게임은 기본으로 `ws://localhost:8765`에 접속합니다. 다른 서버를 쓰려면 환경 변수 `ALKKAGI_SERVER`에 주소를 지정하세요.
-
 ```powershell
-$env:ALKKAGI_SERVER = "ws://192.168.0.10:8765"
+$env:ALKKAGI_SERVER = "ws://localhost:8765"
 conda run --name ht_312 python src/main.py
 ```
-
-다른 PC와 대전하려면 두 게임이 같은 서버에 접속해야 합니다. 클라우드 배포 전에는 한 PC에서 서버를 켜고, 두 PC 모두 `ALKKAGI_SERVER`를 그 PC의 주소로 지정합니다. 서버를 켠 PC는 Windows 방화벽에서 TCP 8765 포트의 인바운드 연결을 허용해야 합니다. 같은 공유기에 있으면 내부 IP(`ipconfig`의 IPv4 주소)로 접속할 수 있고, 다른 네트워크라면 서버를 클라우드에 배포하거나 포트포워딩을 해야 합니다.
 
 서버는 메시지 내용을 해석하지 않고 같은 방의 상대에게 그대로 전달합니다. 게임 메시지는 아래와 같습니다. 좌표는 각자 화면의 회전과 상관없이 회전하지 않은 바둑판 기준 픽셀입니다.
 
