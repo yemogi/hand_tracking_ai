@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pygame
 
-from main_screen import NETWORK_MODE, SCREEN_SIZE
+from main_screen import NETWORK_MODE, SCREEN_SIZE, TUTORIAL_MODE
 
 
 TITLE_DELAY_MS = 1000
@@ -13,7 +13,7 @@ TITLE_FADE_MS = 230
 ART_SIZE = (1672, 941)
 START_BUTTON_AREA = pygame.Rect(612, 615, 449, 133)
 BUTTON_LABEL_AREA = pygame.Rect(692, 641, 288, 84)
-MATCH_MODES = ("1인 대전", "2인 대전", NETWORK_MODE)
+MATCH_MODES = ("1인 대전", "2인 대전", NETWORK_MODE, TUTORIAL_MODE)
 STONE_COUNTS = tuple(range(7, 13))
 DIFFICULTY_MODE = "1인 대전"  # the only mode played against the computer
 DIFFICULTIES = ("하", "중", "상")
@@ -180,6 +180,9 @@ class TitleScreen:
         mode_button = pygame.Rect(0, 0, 390, 112)
         mode_button.center = self.button_rect.center
         self.mode_buttons = [mode_button.move(offset, 0) for offset in (-414, 0, 414)]
+        tutorial_button = pygame.Rect(0, 0, 350, 84)
+        tutorial_button.midtop = (mode_button.centerx, mode_button.bottom + 18)
+        self.mode_buttons.append(tutorial_button)
 
         self.count_heading = make_mode_label(font, "바둑알 개수 선택")
         self.count_labels = [make_mode_label(font, f"{count}개") for count in STONE_COUNTS]
@@ -256,6 +259,8 @@ class TitleScreen:
             if event.key in (pygame.K_LEFT, pygame.K_RIGHT):
                 step = -1 if event.key == pygame.K_LEFT else 1
                 self.focused_button = (self.focused_button + step) % len(buttons)
+            elif self.selected_mode is None and event.key in (pygame.K_UP, pygame.K_DOWN):
+                self.focused_button = MATCH_MODES.index(TUTORIAL_MODE) if event.key == pygame.K_DOWN else 1
             elif self.selected_mode is not None and event.key in (pygame.K_UP, pygame.K_DOWN):
                 # The count grid has two columns; the other menus are a single column.
                 step = 1 if choosing_difficulty or choosing_role else 2
@@ -274,6 +279,8 @@ class TitleScreen:
             return None
 
         if self.selected_mode is None:
+            if MATCH_MODES[self.focused_button] == TUTORIAL_MODE:
+                return MatchChoice(TUTORIAL_MODE, 3)
             self.selected_mode = MATCH_MODES[self.focused_button]
             self.focused_button = 0
             return None
@@ -314,7 +321,7 @@ class TitleScreen:
                 screen.blit(heading, heading_rect)
             for index, (rect, label) in enumerate(zip(buttons, labels)):
                 hovered = rect.collidepoint(mouse_position)
-                focused = self.selected_mode is not None and index == self.focused_button
+                focused = index == self.focused_button
                 highlighted = hovered or focused
                 fill = (130, 77, 43) if hovered else (87, 47, 27)
                 border = (251, 213, 160) if highlighted else (205, 168, 121)
