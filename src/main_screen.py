@@ -14,7 +14,7 @@ from hand_tracking import (
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
 from network import NetworkMatch
-from replay import REPLAY_LABEL_SIZE, REPLAY_MIN_FALLEN, REPLAY_TURN_PAUSE, Replay, ShotRecording
+from replay import REPLAY_LABEL_SIZE, REPLAY_TURN_PAUSE, Replay, ShotRecording
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stone_audio import play_stone_sound
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
@@ -680,7 +680,7 @@ class MainScreen:
                 self._play_launch(hit, flick.power)
             self._check_power_impact(hit, flick.power)
             if hit is not None:
-                self._start_recording(now)
+                self._start_recording(now, hit.stone.color)
             if hit is not None and flick.power >= SPEED_TRAIL_MIN_POWER:
                 self._start_speed_trail(hit, now)
             if self.network is not None and hit is not None:
@@ -941,7 +941,7 @@ class MainScreen:
         self.flick_effects.append((now, power, [], hit, SIDE_HAND_COLORS[self.turn][0]))
         self._play_launch(hit, power)
         self._check_power_impact(hit, power)
-        self._start_recording(now)
+        self._start_recording(now, stone.color)
         if power >= SPEED_TRAIL_MIN_POWER:
             self._start_speed_trail(hit, now)
 
@@ -967,19 +967,20 @@ class MainScreen:
 
     # --- slow-motion replay ---------------------------------------------------------------------
 
-    def _start_recording(self, now: float) -> None:
-        """Starts recording the stones for a replay, unless a shot is already being recorded."""
+    def _start_recording(self, now: float, shooter: str) -> None:
+        """Starts recording the stones for a replay of `shooter`'s (a color) shot, unless a shot
+        is already being recorded."""
         if self.recording is None:
-            self.recording = ShotRecording(now, self.stones.stones)
+            self.recording = ShotRecording(now, self.stones.stones, shooter)
 
     def _update_replay(self, now: float) -> None:
         """Records the shot under way; once its stones settle, replays it in slow motion if it
-        knocked REPLAY_MIN_FALLEN or more stones off. Ends the replay when it is over."""
+        knocked enough stones off (see ShotRecording.worth_replaying). Ends the replay when it is over."""
         if self.recording is not None:
             self.recording.capture(now, self.stones.stones)
             if self.stones.settled:
                 recording, self.recording = self.recording, None
-                if recording.fallen >= REPLAY_MIN_FALLEN:
+                if recording.worth_replaying:
                     self.replay = Replay(recording, now, self.replay_font)
         if self.replay is not None and self.replay.finished(now):
             self.replay = None
@@ -1023,7 +1024,7 @@ class MainScreen:
             self.flick_effects.append((now, shot.power, [], hit, HAND_COLOR))
             self._play_launch(hit, shot.power)
             self._check_power_impact(hit, shot.power)
-            self._start_recording(now)
+            self._start_recording(now, shot.stone.color)
             self._set_phase("settle")
 
     def _end_turn(self) -> None:
