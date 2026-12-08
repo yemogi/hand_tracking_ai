@@ -9,7 +9,11 @@ from title_screen import TitleScreen
 from webcam import CAMERA_RESOLUTIONS, DEFAULT_CAMERA_RESOLUTION, Webcam
 
 
-ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
+# A PyInstaller build unpacks the bundled files into sys._MEIPASS instead of beside the source.
+if getattr(sys, "frozen", False):
+    ASSETS_DIR = Path(sys._MEIPASS) / "assets"
+else:
+    ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
 
 
 class ExitDialog:

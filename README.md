@@ -30,6 +30,18 @@ conda run --name ht_312 python src/main.py
 
 실행하면 Pygame 창이 열립니다. 창을 닫으면 프로그램이 종료됩니다.
 
+## Windows 배포판 만들기
+
+Python 없이 실행할 수 있는 배포판은 PyInstaller로 만듭니다. 프로젝트 폴더에서 아래 명령을 실행하세요.
+
+```powershell
+conda run --name ht_312 powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+`dist\Alkkagi\` 폴더에 실행 파일이 만들어지고, 그 폴더를 압축한 `dist\Alkkagi-windows.zip`도 함께 만들어집니다. 받는 사람은 zip을 풀고 `Alkkagi\Alkkagi.exe`를 실행하면 됩니다. 빌드에 넣을 에셋 목록은 [alkkagi.spec](alkkagi.spec)에 있으니, 게임이 새 에셋을 불러오게 되면 그 목록에도 추가하세요.
+
+배포판은 아직 코드 서명이 없습니다. 그래서 받는 PC에서 SmartScreen 경고가 뜰 수 있고, 스마트 앱 컨트롤이 켜진 PC에서는 실행이 막힙니다.
+
 ## 네트워크 대전
 
 네트워크 대전은 `server/`의 중계 서버를 거쳐 두 PC를 연결합니다. 방장이 "방 만들기"를 하면 5자리 코드가 나오고, 참가자가 "방 참가"에서 그 코드를 입력하면 대전이 시작됩니다. 서로 다른 네트워크에 있어도 됩니다.
