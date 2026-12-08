@@ -89,6 +89,7 @@ class Collision:
     direction: np.ndarray  # velocity of the faster of the two going in (px/s)
     speed_m: float  # relative approach speed along the contact normal (m/s)
     from_power_shot: bool
+    body_ids: tuple[int, int]
 
 
 class StoneBoard:
@@ -159,7 +160,7 @@ class StoneBoard:
                            or id(b) in self._power_bodies and vb @ normal < 0)
         if from_power_shot:
             self._power_bodies.update((id(a), id(b)))
-        self.collisions.append(Collision(point, faster, speed_m, bool(from_power_shot)))
+        self.collisions.append(Collision(point, faster, speed_m, bool(from_power_shot), (id(a), id(b))))
 
     def pop_fall_speeds(self) -> list[float]:
         speeds, self.fall_speeds = self.fall_speeds, []

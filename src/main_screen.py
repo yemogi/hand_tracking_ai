@@ -17,7 +17,7 @@ from network import NetworkMatch
 from replay import REPLAY_LABEL_SIZE, REPLAY_TURN_PAUSE, Replay, ShotRecording
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stone_audio import play_stone_sound
-from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
+from stones import FALL_TIME, FOLLOW_THROUGH_M, Collision, Hit, Stone, StoneBoard
 from webcam import DEFAULT_CAMERA_RESOLUTION, Webcam
 
 
@@ -117,6 +117,15 @@ TWO_PLAYER_MODE = "2인 대전"
 # player sends where every stone ended up, and the other board takes those positions so the two
 # never drift apart. Positions go over the network as on the upright board, whatever each player's view.
 NETWORK_MODE = "2인 대전(네트워크)"
+TUTORIAL_MODE = "튜토리얼"
+TUTORIAL_TARGET_GRID = ((3, 6), (6, 4), (9, 5))
+TUTORIAL_STRIKER_GRID = (6, 10)
+TUTORIAL_INSTRUCTIONS = {
+    "aim": ("순서대로 하나씩 쳐 보세요!", ("아래쪽 흑돌의 방향을 바꿔 가며", "백돌을 번호 순서대로 맞히세요.")),
+    "retry": ("다시 쳐 보세요!", ("흑돌로 표시된 백돌을", "한 번에 하나만 맞히세요.")),
+    "rotate": ("손바닥으로 판을 돌려 보세요!", ("오른손 손바닥을 카메라에 보인 뒤,", "왼쪽으로 쓸어 넘기세요.", "판이 반시계 방향으로 돌아갑니다.")),
+    "done": ("튜토리얼 완료!", ("R: 다시 연습하기", "ESC: 메뉴로 돌아가기")),
+}
 SETTLE_GRACE = 2.0  # seconds the receiving board may keep sliding before it takes the sender's positions
 TURN_PAUSE = 0.5  # seconds after every stone stopped before the next turn starts
 CPU_THINK_TIME = 1.0  # minimum seconds the computer "thinks" before aiming
@@ -261,7 +270,7 @@ def load_speed_trail_images(assets_dir: Path) -> dict[str, tuple[pygame.Surface,
     return {PLAYER_SIDE: (dark_flash, dark_trail), CPU_SIDE: (flash, trail)}
 
 
-def make_controls_panel(assets_dir: Path) -> pygame.Surface:
+def make_controls_panel(assets_dir: Path, instructions: tuple[str, tuple[str, ...]] | None = None) -> pygame.Surface:
     panel = pygame.Surface((WEBCAM_PANEL_WIDTH, 196), pygame.SRCALPHA)
     paper = pygame.Rect(0, 0, panel.get_width(), panel.get_height() - 6)
     ink = (63, 35, 22)
@@ -271,15 +280,16 @@ def make_controls_panel(assets_dir: Path) -> pygame.Surface:
 
     heading_font = pygame.font.SysFont(KOREAN_FONTS, 26, bold=True)
     body_font = pygame.font.SysFont(KOREAN_FONTS, 24, bold=True)
-    heading = heading_font.render("조작 방법", True, (255, 242, 217))
+    title, lines = instructions or ("조작 방법", ("카메라에 손이 보이도록 올리고,", "엄지와 검지로 알을 튕겨 보세요!"))
+    heading = heading_font.render(title, True, (255, 242, 217))
     heading_rect = heading.get_rect(midleft=(29, 35))
     pygame.draw.rect(panel, ink, heading_rect.inflate(24, 10), border_radius=15)
     panel.blit(heading, heading_rect)
-    for index, line in enumerate((
-        "카메라에 손이 보이도록 올리고,",
-        "엄지와 검지로 알을 튕겨 보세요!",
-    )):
-        panel.blit(body_font.render(line, True, ink), (23, 114 + 34 * index))
+    for index, line in enumerate(lines):
+        panel.blit(body_font.render(line, True, ink), (23, (82 if instructions else 114) + 34 * index))
+
+    if instructions is not None:
+        return panel
 
     drawing = pygame.image.load(assets_dir / "alkkagi-controls-gesture.png").convert_alpha()
     drawing = drawing.subsurface(drawing.get_bounding_rect(min_alpha=32))
@@ -543,6 +553,7 @@ class MainScreen:
         self.difficulty = difficulty or DEFAULT_DIFFICULTY
         self.single_player = mode == SINGLE_PLAYER_MODE
         self.two_player = mode == TWO_PLAYER_MODE
+        self.tutorial = mode == TUTORIAL_MODE
         self.turn_based = self.single_player or self.two_player or network is not None
         self.upright_board = load_board(assets_dir)
         self.board = self.upright_board
@@ -584,7 +595,11 @@ class MainScreen:
         # Center the webcam panel in the space to the right of the board.
         panel_center_x = (self.board_rect.right + SCREEN_SIZE[0]) // 2
         self.webcam_panel = WebcamPanel(panel_center_x, self.board_rect.top, self.webcam, self.tracker)
-        self.controls_panel = make_controls_panel(assets_dir)
+        self.tutorial_panels = {
+            stage: make_controls_panel(assets_dir, instructions)
+            for stage, instructions in TUTORIAL_INSTRUCTIONS.items()
+        } if self.tutorial else {}
+        self.controls_panel = self.tutorial_panels["aim"] if self.tutorial else make_controls_panel(assets_dir)
         self.controls_rect = self.controls_panel.get_rect(midbottom=(panel_center_x, self.board_rect.bottom))
 
     def reset_stones(self) -> None:
@@ -617,6 +632,12 @@ class MainScreen:
         self.power_shot = False  # a power shot is under way and its first collision gets the burst
         self.recording: ShotRecording | None = None  # the shot under way, frame by frame
         self.replay: Replay | None = None  # the slow-motion replay being shown
+        if self.tutorial:
+            self.tutorial_next = 0
+            self.tutorial_stage = "aim"
+            self.tutorial_contacts: set[int] | None = None
+            self._place_tutorial_stones()
+            return
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
         for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[self.stone_count]):
@@ -627,6 +648,43 @@ class MainScreen:
                     self.stones.add_stone(side, grid_intersection(column, row))
         if self.network is not None:
             self._show_view(self.my_side)  # white sits across the board
+
+    def _place_tutorial_stones(self) -> None:
+        self.stones.clear()
+        self.speed_trails.clear()
+        self.tutorial_targets = {
+            index: self.stones.add_stone(CPU_SIDE, grid_intersection(column, row), number=index)
+            for index, (column, row) in enumerate(TUTORIAL_TARGET_GRID) if index >= self.tutorial_next
+        }
+        self.stones.add_stone(PLAYER_SIDE, grid_intersection(*TUTORIAL_STRIKER_GRID), number=len(TUTORIAL_TARGET_GRID))
+
+    def _update_tutorial_shot(self, collisions: list[Collision]) -> None:
+        if self.tutorial_contacts is None:
+            return
+        for collision in collisions:
+            self.tutorial_contacts.update(collision.body_ids)
+        if not self.stones.settled:
+            return
+        hit_targets = {index for index, stone in self.tutorial_targets.items()
+                       if id(stone.body) in self.tutorial_contacts}
+        if hit_targets == {self.tutorial_next}:
+            self.tutorial_next += 1
+            self.tutorial_stage = "aim" if self.tutorial_next < len(TUTORIAL_TARGET_GRID) else "rotate"
+        else:
+            self.tutorial_stage = "retry"
+        self.tutorial_contacts = None
+        self.flick_effects.clear()
+        self._place_tutorial_stones()
+
+    def _draw_tutorial_targets(self, screen: pygame.Surface) -> None:
+        for index, stone in self.tutorial_targets.items():
+            if not stone.on_board:
+                continue
+            center = self.board_rect.topleft + pygame.Vector2(*stone.position)
+            if index == self.tutorial_next:
+                pygame.draw.circle(screen, (255, 197, 84), center, STONE_RADIUS + 5, width=3)
+            label = self.badge_font.render(str(index + 1), True, (63, 35, 22))
+            screen.blit(label, label.get_rect(center=center))
 
     def handle_event(self, event: pygame.event.Event) -> None:
         if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
@@ -669,22 +727,30 @@ class MainScreen:
             return  # the stones on screen are the replay's, not the real ones
         if self.turn_based and self.phase != "player":
             return  # not the player's turn: the hand is still drawn but can't hit anything
+        if self.tutorial and (self.tutorial_contacts is not None or self.tutorial_stage in ("rotate", "done")):
+            return
         for flick in flicks:
             path = self._flick_path(flick)
             self._learn_guide(flick, path)
-            colors = (self.turn,) if self.turn_based else None
+            colors = (self.turn,) if self.turn_based or self.tutorial else None
             hit = self.stones.flick(path, self._tip_radius(flick.finger), flick.power, flick.finger, colors)
             self.last_hit = (flick, hit)
             self.flick_effects.append((flick.timestamp, flick.power, path, hit, self._hand_colors()[0]))
             if hit is not None:
                 self._play_launch(hit, flick.power)
             self._check_power_impact(hit, flick.power)
-            if hit is not None:
+            if hit is not None and not self.tutorial:
                 self._start_recording(now, hit.stone.color)
             if hit is not None and flick.power >= SPEED_TRAIL_MIN_POWER:
                 self._start_speed_trail(hit, now)
             if self.network is not None and hit is not None:
                 self._send_shot(hit, flick.power)
+            if self.tutorial:
+                if hit is None:
+                    self.tutorial_stage = "retry"
+                else:
+                    self.tutorial_contacts = set()
+                    break
             if self.turn_based and hit is not None:
                 # A miss doesn't use up the turn; a hit ends it once the stones stop.
                 self._set_phase("settle")
@@ -727,7 +793,7 @@ class MainScreen:
         follow = FOLLOW_THROUGH_M * self.stones.px_per_m
         origin = points[INDEX_TIP] - self.board_rect.topleft
         end = origin + motion * (distance + follow) / distance
-        colors = (self.turn,) if self.turn_based else None
+        colors = (self.turn,) if self.turn_based or self.tutorial else None
         aim = self.stones.aim([origin, end], self._tip_radius("index"), colors)
 
         corner = np.array(self.board_rect.topleft)
@@ -821,6 +887,8 @@ class MainScreen:
     def _request_rotation(self, now: float) -> None:
         if self.rotation_start is not None:
             return
+        if self.tutorial and self.tutorial_stage != "rotate":
+            return
         if self.replay is not None:
             self.slap_note = (now, "slap ignored - replay showing")
         elif self.phase != "player":
@@ -837,6 +905,8 @@ class MainScreen:
             self.rotation_start = None
             self._turn_board(1)
             self.side_views[self.turn] = self.quarter_turns
+            if self.tutorial:
+                self.tutorial_stage = "done"
 
     def _turn_board(self, quarters: int) -> None:
         """Turns the board and its stones left by `quarters` quarter turns at once (no animation)."""
@@ -1174,6 +1244,8 @@ class MainScreen:
             self.power_impacts.append(PowerImpact(now, self.board_rect.topleft + first.point, first.direction))
         elif not self.stones.moving:
             self.power_shot = False  # the shot ended without touching another stone
+        if self.tutorial:
+            self._update_tutorial_shot(collisions)
 
     def _start_speed_trail(self, hit: Hit, now: float) -> None:
         self.speed_trails.append(
@@ -1352,6 +1424,8 @@ class MainScreen:
             else:
                 self._draw_speed_trails(screen, now, self.board_rect.topleft)
                 self._draw_stones(screen, self.board_rect.topleft)
+                if self.tutorial:
+                    self._draw_tutorial_targets(screen)
         self._draw_cpu_aim(screen, now)
         self._draw_counters(screen, replay_stones)
         self._draw_turn(screen, now)
@@ -1365,7 +1439,8 @@ class MainScreen:
         self._draw_pointer(screen, now)
         panel_bottom = self.webcam_panel.draw(screen, self._hand_colors()[0])
         self._draw_status(screen, panel_bottom + 16)
-        screen.blit(self.controls_panel, self.controls_rect)
+        controls = self.tutorial_panels[self.tutorial_stage] if self.tutorial else self.controls_panel
+        screen.blit(controls, self.controls_rect)
         if self.result is not None:
             self.result.draw(screen, now)
         self._draw_power_impacts(screen, now)
