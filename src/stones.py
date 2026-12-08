@@ -87,6 +87,8 @@ class Hit:
 class Collision:
     point: np.ndarray  # where two stones met (board pixels)
     direction: np.ndarray  # velocity of the faster of the two going in (px/s)
+    speed_m: float  # relative approach speed along the contact normal (m/s)
+    from_power_shot: bool
 
 
 class StoneBoard:
@@ -99,6 +101,8 @@ class StoneBoard:
             self.space.on_collision(begin=self._on_collision_begin)
         self.stones: list[Stone] = []
         self.collisions: list[Collision] = []  # stone-on-stone hits since the last pop_collisions()
+        self.fall_speeds: list[float] = []
+        self._power_bodies: set[int] = set()
         self._accumulator = 0.0
         self._next_number = 0
 
@@ -127,20 +131,39 @@ class StoneBoard:
                     self.space.remove(stone.body, stone.shape)
         self.stones = []
         self.collisions = []
+        self.fall_speeds = []
+        self._power_bodies.clear()
         self._next_number = 0
 
     def pop_collisions(self) -> list[Collision]:
         collisions, self.collisions = self.collisions, []
         return collisions
 
+    def mark_shot(self, stone: Stone, powered: bool) -> None:
+        body_id = id(stone.body)
+        if powered:
+            self._power_bodies.add(body_id)
+        else:
+            self._power_bodies.discard(body_id)
+
     def _record_collision(self, a, b, normal) -> None:
         """Notes a hit between bodies `a` and `b` (`normal` points from a to b) if they close in."""
         va, vb = np.array(a.velocity, dtype=float), np.array(b.velocity, dtype=float)
-        if float((va - vb) @ np.array(normal, dtype=float)) <= STOP_SPEED_M * self.px_per_m:
+        normal = np.array(normal, dtype=float)
+        speed_m = float((va - vb) @ normal) / self.px_per_m
+        if speed_m <= STOP_SPEED_M:
             return  # resting contact, not a hit
         point = (np.array(a.position, dtype=float) + np.array(b.position, dtype=float)) / 2
         faster = va if va @ va >= vb @ vb else vb
-        self.collisions.append(Collision(point, faster))
+        from_power_shot = (id(a) in self._power_bodies and va @ normal > 0
+                           or id(b) in self._power_bodies and vb @ normal < 0)
+        if from_power_shot:
+            self._power_bodies.update((id(a), id(b)))
+        self.collisions.append(Collision(point, faster, speed_m, bool(from_power_shot)))
+
+    def pop_fall_speeds(self) -> list[float]:
+        speeds, self.fall_speeds = self.fall_speeds, []
+        return speeds
 
     def _on_collision_begin(self, arbiter, _space, _data) -> None:
         first, second = arbiter.shapes
@@ -273,6 +296,7 @@ class StoneBoard:
             speed = math.hypot(*velocity)
             if speed <= max(deceleration, stop):
                 stone.body.velocity = velocity * 0
+                self._power_bodies.discard(id(stone.body))
             else:
                 stone.body.velocity = velocity * ((speed - deceleration) / speed)
             if self.space is not None:
@@ -289,6 +313,8 @@ class StoneBoard:
             if not (0 <= x <= width and 0 <= y <= height):
                 # The center went past the board edge: the stone tips over and falls off.
                 stone.falling = 0.0
+                self._power_bodies.discard(id(stone.body))
+                self.fall_speeds.append(math.hypot(*stone.body.velocity) / self.px_per_m)
                 if self.space is not None:
                     self.space.remove(stone.body, stone.shape)
         self.stones = [s for s in self.stones if s.falling is None or s.falling < FALL_TIME]
