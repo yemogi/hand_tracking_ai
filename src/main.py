@@ -191,6 +191,13 @@ def main() -> None:
                     camera_menu.open = False
                     exit_dialog.request(screen)
                     continue
+                if (
+                    isinstance(active_screen, MainScreen)
+                    and active_screen.tutorial
+                    and event.type == pygame.KEYDOWN
+                    and event.key == pygame.K_ESCAPE
+                ):
+                    camera_menu.open = False
                 if isinstance(active_screen, MainScreen) and camera_menu.handle_event(event, active_screen.webcam):
                     continue
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
