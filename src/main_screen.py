@@ -538,8 +538,10 @@ class MainScreen:
         self.guide_turn: dict[tuple[str, str], float] = {}
         self.pointer: np.ndarray | None = None  # screen position the index finger points at
         self.pointer_seen = 0.0  # last frame the pointing pose was seen
-        self.select_since: float | None = None  # when the pointer came to rest on the button
+        self.pointed: str | None = None  # the button the pointer rests on (see _buttons)
+        self.select_since: float | None = None  # when the pointer came to rest on that button
         self.select_done = False  # the button was pressed; the pointer has to leave it to press again
+        self.wants_menu = False  # the menu button was pressed; main goes back to the title screen
         self.difficulty = difficulty or DEFAULT_DIFFICULTY
         self.single_player = mode == SINGLE_PLAYER_MODE
         self.two_player = mode == TWO_PLAYER_MODE
@@ -629,13 +631,16 @@ class MainScreen:
             self._show_view(self.my_side)  # white sits across the board
 
     def handle_event(self, event: pygame.event.Event) -> None:
-        if event.type == pygame.KEYDOWN and event.key == pygame.K_r:
-            if self.network is None:
-                self.reset_stones()
-            elif self.phase == "over" and self.network_note is None:
-                # Mid-match the two boards would part ways, so a network rematch waits for the end.
-                self.network.client.send({"type": "restart"})
-                self.reset_stones()
+        """The match is played by hand only: its buttons are pressed with the pointer (see
+        _update_pointer), so it takes no keys or clicks."""
+
+    def _restart(self) -> None:
+        if self.network is None:
+            self.reset_stones()
+        elif self.phase == "over" and self.network_note is None:
+            # Mid-match the two boards would part ways, so a network rematch waits for the end.
+            self.network.client.send({"type": "restart"})
+            self.reset_stones()
 
     def _toggle_beginner(self, now: float) -> None:
         self.beginner = not self.beginner
@@ -747,30 +752,46 @@ class MainScreen:
         screen.set_clip(None)
 
     def _update_pointer(self, hand: Hand | None, now: float) -> None:
-        """Moves the pointer with the pointing index finger, and presses the beginner mode button
+        """Moves the pointer with the pointing index finger, and presses the button it points at
         once the pointer has rested on it for SELECT_TIME."""
         if hand is not None and is_pointing(hand):
             self.pointer = frame_to_screen(hand.points[INDEX_TIP], hand.frame_size)
             self.pointer_seen = now
         elif now - self.pointer_seen > POINTER_GRACE:
             self.pointer = None
-        if self.result is not None or not self._pointing_at_button():
+        pointed = None
+        if self.pointer is not None:
+            pointed = next((name for name, rect in self._buttons().items() if rect.collidepoint(self.pointer)), None)
+        if pointed != self.pointed:
+            self.pointed = pointed
             self.select_since, self.select_done = None, False
-            return
-        if self.select_done:
+        if pointed is None or self.select_done:
             return
         if self.select_since is None:
             self.select_since = now
         if now - self.select_since >= SELECT_TIME:
-            self._toggle_beginner(now)
             self.select_done = True
+            self._press(pointed, now)
 
-    def _pointing_at_button(self) -> bool:
-        return self.pointer is not None and BEGINNER_BUTTON.collidepoint(self.pointer)
+    def _buttons(self) -> dict[str, pygame.Rect]:
+        """The buttons the pointer can press right now, by name."""
+        if self.result is not None:
+            return self.result.buttons() if self.result.buttons_ready else {}
+        if self.network_note is not None:
+            return {"menu": self._note_menu_button()}
+        return {"beginner": BEGINNER_BUTTON}
+
+    def _press(self, name: str, now: float) -> None:
+        if name == "beginner":
+            self._toggle_beginner(now)
+        elif name == "restart":
+            self._restart()
+        elif name == "menu":
+            self.wants_menu = True
 
     def _draw_pointer(self, screen: pygame.Surface, now: float) -> None:
-        """The pointer, with a ring filling up while it rests on the button."""
-        if self.pointer is None or self.result is not None:
+        """The pointer, with a ring filling up while it rests on a button."""
+        if self.pointer is None:
             return
         center = (round(self.pointer[0]), round(self.pointer[1]))
         if self.select_since is not None and not self.select_done:
@@ -791,7 +812,7 @@ class MainScreen:
                                        BEGINNER_ON_COLOR if on else (249, 229, 199))
         hint = self.hint_font.render("검지로 가리키면 켜기/끄기", True, (205, 168, 121))
         panel = BEGINNER_BUTTON
-        hovered = self._pointing_at_button()
+        hovered = self.pointed == "beginner"
         backdrop = pygame.Surface(panel.size, pygame.SRCALPHA)
         fill = (88, 49, 29, 245) if hovered else (43, 23, 14, 235)
         pygame.draw.rect(backdrop, fill, backdrop.get_rect(), border_radius=16)
@@ -923,6 +944,8 @@ class MainScreen:
                     self.reset_stones()
                 elif kind in ("peer_left", "disconnected") and self.network_note is None:
                     self.network_note = "상대가 나갔습니다" if kind == "peer_left" else "서버와 연결이 끊겼습니다"
+                    if self.result is not None:
+                        self.result.restart_enabled = False  # no one left to play again with
                     if self.phase != "over":
                         self._set_phase("over")
             except (KeyError, TypeError, ValueError, IndexError):
@@ -957,13 +980,27 @@ class MainScreen:
         if self.network_note is None or self.result is not None:
             return
         text = self.note_font.render(self.network_note, True, TURN_TEXT_COLOR)
-        hint = self.badge_font.render("ESC: 메뉴로", True, (205, 168, 121))
-        box = text.get_rect(center=self.board_rect.center).inflate(80, 110)
+        button = self._note_menu_button()
+        box = pygame.Rect(0, 0, max(text.get_width(), button.width) + 80, 200)
+        box.midbottom = (button.centerx, button.bottom + 24)
         note = pygame.Surface(box.size, pygame.SRCALPHA)
         pygame.draw.rect(note, (23, 11, 5, 215), note.get_rect(), border_radius=20)
-        note.blit(text, text.get_rect(center=(box.width // 2, box.height // 2 - 20)))
-        note.blit(hint, hint.get_rect(center=(box.width // 2, box.height - 32)))
+        note.blit(text, text.get_rect(center=(box.width // 2, 50)))
         screen.blit(note, box)
+
+        hovered = self.pointed == "menu"
+        fill = (88, 49, 29) if hovered else (43, 23, 14)
+        pygame.draw.rect(screen, fill, button, border_radius=16)
+        border = BEGINNER_ON_COLOR if hovered else (129, 85, 48)
+        pygame.draw.rect(screen, border, button, width=3 if hovered else 2, border_radius=16)
+        label = self.badge_font.render("메뉴로", True, BEGINNER_ON_COLOR if hovered else TURN_TEXT_COLOR)
+        screen.blit(label, label.get_rect(center=button.center))
+
+    def _note_menu_button(self) -> pygame.Rect:
+        """The menu button in the note shown when a network match stops."""
+        button = pygame.Rect(0, 0, 240, 72)
+        button.center = (self.board_rect.centerx, self.board_rect.centery + 40)
+        return button
 
     # --- slow-motion replay ---------------------------------------------------------------------
 
@@ -1310,7 +1347,7 @@ class MainScreen:
             lines.append((f"  {self.slap_note[1]}", hand_color))
         elif (swing := self.tracker.slap_progress(now)) is not None:
             lines.append((f"  slap swing {swing:.1f} / {SLAP_DISTANCE} hand sizes", IGNORED_HAND_COLOR))
-        lines.append(("R: reset   slap: turn board   ESC: menu", IGNORED_HAND_COLOR))
+        lines.append(("slap: turn board   ESC: menu", IGNORED_HAND_COLOR))
 
         panel = pygame.Rect(0, top, WEBCAM_PANEL_WIDTH, STATUS_PANEL_HEIGHT)
         panel.centerx = self.webcam_panel.center_x
@@ -1362,15 +1399,16 @@ class MainScreen:
         self._draw_flicks(screen, now)
         self._draw_beginner_note(screen, now)
         self._draw_network_note(screen)
-        self._draw_pointer(screen, now)
         panel_bottom = self.webcam_panel.draw(screen, self._hand_colors()[0])
         self._draw_status(screen, panel_bottom + 16)
         screen.blit(self.controls_panel, self.controls_rect)
         if self.result is not None:
+            self.result.hovered = self.pointed
             self.result.draw(screen, now)
         self._draw_power_impacts(screen, now)
         if self.replay is not None:
             self.replay.draw_label(screen, now)
+        self._draw_pointer(screen, now)  # on top of everything, the result screen's buttons included
 
     def close(self) -> None:
         if self.result is not None:

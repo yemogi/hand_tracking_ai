@@ -18,8 +18,15 @@ VICTORY, DEFEAT, DRAW = "victory", "defeat", "draw"
 
 TITLE_Y = 380  # center of the big title
 CARD_Y = 690  # center of the remaining-stones card, with a clear gap below the subtitle
-HINT_Y = 990
-HINT_TEXT = "R: 다시 시작      ESC: 메뉴"
+# The two buttons under the card, pressed like the beginner mode button: point with the index
+# finger and rest the pointer on one (the main screen moves the pointer and presses them).
+BUTTON_Y = 935  # center of the buttons
+BUTTON_SIZE = (330, 104)
+BUTTON_GAP = 70
+BUTTON_LABELS = {"restart": "다시 시작", "menu": "메뉴로"}
+BUTTON_HINT = "검지로 가리켜서 선택"
+BUTTON_HINT_Y = BUTTON_Y + BUTTON_SIZE[1] // 2 + 34
+BUTTON_HOVER_COLOR = (255, 214, 120)
 
 CONFETTI_COLORS = (
     (255, 94, 98), (255, 200, 61), (84, 214, 131), (76, 163, 255),
@@ -357,7 +364,8 @@ class ResultScreen:
         title_font = pygame.font.SysFont(fonts, 210, bold=True)
         subtitle_font = pygame.font.SysFont(fonts, 50, bold=True)
         card_font = pygame.font.SysFont(fonts, 40, bold=True)
-        hint_font = pygame.font.SysFont(fonts, 34, bold=True)
+        button_font = pygame.font.SysFont(fonts, 40, bold=True)
+        hint_font = pygame.font.SysFont(fonts, 24, bold=True)
 
         if outcome == VICTORY:
             title = f"{winner} 승리!" if winner else "승리!"
@@ -401,7 +409,15 @@ class ResultScreen:
             self.backdrop = pygame.Surface(screen_size)
             self.backdrop.fill(self.backdrop_color)
         self.subtitle = render_title(subtitle_font, subtitle, subtitle_color, subtitle_color, (20, 12, 8), 3)
-        self.hint = hint_font.render(HINT_TEXT, True, (250, 236, 210))
+        cold = outcome == DEFEAT
+        self.button_text = {
+            name: button_font.render(label, True, (214, 222, 238) if cold else (255, 238, 208))
+            for name, label in BUTTON_LABELS.items()
+        }
+        self.hint = hint_font.render(BUTTON_HINT, True, (150, 162, 186) if cold else (220, 190, 150))
+        self.restart_enabled = True  # off once a network opponent has left
+        self.hovered: str | None = None  # the button the pointer rests on, set by the main screen
+        self.buttons_ready = False  # the buttons have fully appeared and may be pressed
         self.card = self._make_card(card_font, counts, stone_images)
 
         self.sound = result_sound(outcome)
@@ -454,6 +470,18 @@ class ResultScreen:
         ground = self.rng.uniform(height * 0.55, height + 40)
         return [self.rng.uniform(-200, width), y, speed, self.rng.uniform(18, 42), self.rng.uniform(70, 150), ground]
 
+    def buttons(self) -> dict[str, pygame.Rect]:
+        """The buttons on screen, by name ("restart", "menu"), side by side and centered."""
+        names = ["restart", "menu"] if self.restart_enabled else ["menu"]
+        width = len(names) * BUTTON_SIZE[0] + (len(names) - 1) * BUTTON_GAP
+        left = self.center_x - width // 2
+        rects = {}
+        for index, name in enumerate(names):
+            rect = pygame.Rect((0, 0), BUTTON_SIZE)
+            rect.midleft = (left + index * (BUTTON_SIZE[0] + BUTTON_GAP), BUTTON_Y)
+            rects[name] = rect
+        return rects
+
     # --- per frame --------------------------------------------------------------------------------
 
     def draw(self, screen: pygame.Surface, now: float) -> None:
@@ -482,7 +510,7 @@ class ResultScreen:
         screen.blit(self.backdrop, (0, 0))
 
     def _draw_footer(self, screen: pygame.Surface, t: float, reveal: float) -> None:
-        """The subtitle, the remaining-stones card and the key hint, revealed from `reveal` seconds."""
+        """The subtitle, the remaining-stones card and the buttons, revealed from `reveal` seconds."""
         appear = ease_out_cubic(progress(t, reveal, 0.6))
         if appear <= 0:
             return
@@ -494,12 +522,32 @@ class ResultScreen:
             card = self.card.copy()
             card.set_alpha(round(255 * card_appear))
             screen.blit(card, card.get_rect(center=(self.center_x, CARD_Y + 30 * (1 - card_appear))))
-        hint_appear = progress(t, reveal + 0.9, 0.5)
-        if hint_appear > 0:
+        button_appear = progress(t, reveal + 0.9, 0.5)
+        self.buttons_ready = button_appear >= 1
+        if button_appear > 0:
+            self._draw_buttons(screen, button_appear)
             blink = 0.65 + 0.35 * math.sin((t - reveal) * 3.2)
             hint = self.hint.copy()
-            hint.set_alpha(round(255 * hint_appear * blink))
-            screen.blit(hint, hint.get_rect(center=(self.center_x, HINT_Y)))
+            hint.set_alpha(round(255 * button_appear * blink))
+            screen.blit(hint, hint.get_rect(center=(self.center_x, BUTTON_HINT_Y)))
+
+    def _draw_buttons(self, screen: pygame.Surface, appear: float) -> None:
+        cold = self.outcome == DEFEAT
+        for name, rect in self.buttons().items():
+            hovered = name == self.hovered
+            if cold:
+                fill = (52, 62, 84, 245) if hovered else (26, 32, 46, 230)
+                border = (200, 212, 236) if hovered else (110, 124, 150)
+            else:
+                fill = (110, 62, 32, 245) if hovered else (52, 28, 14, 230)
+                border = BUTTON_HOVER_COLOR if hovered else (214, 160, 92)
+            button = pygame.Surface(rect.size, pygame.SRCALPHA)
+            pygame.draw.rect(button, fill, button.get_rect(), border_radius=26)
+            pygame.draw.rect(button, border, button.get_rect(), width=4 if hovered else 3, border_radius=26)
+            text = self.button_text[name]
+            button.blit(text, text.get_rect(center=button.get_rect().center))
+            button.set_alpha(round(255 * appear))
+            screen.blit(button, rect.move(0, round(20 * (1 - appear))))
 
     # --- victory ----------------------------------------------------------------------------------
 
