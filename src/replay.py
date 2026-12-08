@@ -2,7 +2,7 @@
 
 From the moment a stone is struck until every stone has stopped, each frame's stone positions are
 recorded. If REPLAY_MIN_FALLEN or more stones fell off in that time, the recording is played back
-at REPLAY_SPEED, with a blinking "Replay" label in the upper left of the screen. The game waits for
+at REPLAY_SPEED (unless they were all the shooter's own stones), with a blinking "Replay" label in the upper left of the screen. The game waits for
 the replay to end before the next turn starts.
 """
 
@@ -48,8 +48,9 @@ Frame = dict[int, StoneSnapshot]  # stone number -> snapshot
 class ShotRecording:
     """Stone positions frame by frame, from the strike until the stones settle."""
 
-    def __init__(self, now: float, stones: list[Stone]) -> None:
+    def __init__(self, now: float, stones: list[Stone], shooter: str) -> None:
         self.start = now
+        self.shooter = shooter  # color of the stone that was struck
         self.times: list[float] = []  # seconds since the recording started
         self.frames: list[Frame] = []
         self.capture(now, stones)
@@ -62,12 +63,22 @@ class ShotRecording:
         self.times.append(now - self.start)
         self.frames.append(frame)
 
-    @property
-    def fallen(self) -> int:
-        """How many stones went off the board between the first and the last frame."""
+    def fallen(self, color: str | None = None) -> int:
+        """How many stones (of `color`, or of any color) went off the board between the first
+        and the last frame."""
         def on_board(frame: Frame) -> int:
-            return sum(1 for snapshot in frame.values() if snapshot.on_board)
+            return sum(
+                1 for snapshot in frame.values()
+                if snapshot.on_board and (color is None or snapshot.color == color)
+            )
         return on_board(self.frames[0]) - on_board(self.frames[-1])
+
+    @property
+    def worth_replaying(self) -> bool:
+        """REPLAY_MIN_FALLEN or more stones fell off, and not only the shooter's own: at least
+        one opponent stone went with them."""
+        fallen = self.fallen()
+        return fallen >= REPLAY_MIN_FALLEN and fallen > self.fallen(self.shooter)
 
 
 class Replay:
