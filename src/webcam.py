@@ -1,12 +1,15 @@
 import sys
 import threading
 import time
+from collections import deque
 
 import cv2
 import numpy as np
 
 
 REQUESTED_FPS = 30  # without asking, DirectShow often runs the camera at only ~24 fps
+CAMERA_RESOLUTIONS = ((320, 240), (640, 480), (960, 540), (1280, 720), (1920, 1080))
+DEFAULT_CAMERA_RESOLUTION = (640, 480)
 # Frame timestamps. time.monotonic() only ticks every 15.6 ms on Windows, and frames reach us with
 # 10-30 ms of jitter on top of that, so raw arrival times would make a 33 ms frame gap read anywhere
 # from 16 to 60 ms. Flick power is distance / time between frames, so that jitter alone could halve or
@@ -19,6 +22,29 @@ PERIOD_WINDOW = 30  # recent arrival intervals whose median is the frame period
 DROP_GAP = 2.5  # frame periods
 CLOCK_PULL = 0.1  # fraction of the clock's offset from the arrival time corrected per frame
 CLOCK_RESYNC = 0.25  # seconds; a clock further off than this (a camera stall) jumps to the arrival time
+
+
+class FrameRate:
+    """Counts frames completed in the past second on a worker thread."""
+
+    def __init__(self) -> None:
+        self._times: deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def _discard_old_frames(self, now: float) -> None:
+        while self._times and self._times[0] <= now - 1.0:
+            self._times.popleft()
+
+    def record(self, now: float) -> None:
+        with self._lock:
+            self._times.append(now)
+            self._discard_old_frames(now)
+
+    @property
+    def fps(self) -> int:
+        with self._lock:
+            self._discard_old_frames(time.perf_counter())
+            return len(self._times)
 
 
 class FrameClock:
@@ -55,42 +81,79 @@ class Webcam:
         self.failed = False
         self._frame: np.ndarray | None = None
         self._timestamp = 0.0
+        self._frame_rate = FrameRate()
         self._lock = threading.Lock()
         self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def _open(self) -> cv2.VideoCapture:
+    def set_resolution(self, size: tuple[int, int]) -> None:
+        with self._lock:
+            if size != self.size or self.failed:
+                self.size = size
+                self.failed = False
+                self._frame = None
+
+    def _open(self, size: tuple[int, int]) -> cv2.VideoCapture:
         # DirectShow opens much faster than the default MSMF backend on Windows.
         if sys.platform == "win32":
             capture = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
         else:
             capture = cv2.VideoCapture(self.index)
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
         capture.set(cv2.CAP_PROP_FPS, REQUESTED_FPS)
         return capture
 
     def _run(self) -> None:
-        capture = self._open()
-        if not capture.isOpened():
-            self.failed = True
-            return
+        while self._running:
+            with self._lock:
+                size = self.size
+                failed = self.failed
+            if failed:
+                time.sleep(0.05)
+                continue
+            self._capture(size)
+
+    def _capture(self, size: tuple[int, int]) -> None:
+        capture = self._open(size)
         clock = FrameClock()
         try:
-            while self._running:
+            if not capture.isOpened():
+                with self._lock:
+                    if self.size == size:
+                        self.failed = True
+                return
+            deadline = time.perf_counter() + 3.0
+            while self._running and self.size == size:
                 ok, frame = capture.read()
+                arrival = time.perf_counter()
                 if not ok:
+                    if arrival >= deadline:
+                        with self._lock:
+                            if self.size == size:
+                                self.failed = True
+                                self._frame = None
+                        return
                     time.sleep(0.01)
                     continue
-                timestamp = clock.tick(time.perf_counter())
+                deadline = arrival + 3.0
+                timestamp = clock.tick(arrival)
                 # Mirror the image so moving a hand right moves it right on screen.
                 frame = cv2.flip(frame, 1)
                 with self._lock:
+                    if self.size != size:
+                        return
+                    self._frame_rate.record(arrival)
                     self._frame = frame
-                    self._timestamp = timestamp
+                    # A new clock may start behind the previous stream's last timestamp.
+                    self._timestamp = max(timestamp, self._timestamp + 0.0011)
         finally:
             capture.release()
+
+    @property
+    def fps(self) -> int:
+        return self._frame_rate.fps
 
     def latest_frame(self) -> np.ndarray | None:
         """Returns the most recent BGR frame, or None until the camera delivers one."""
