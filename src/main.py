@@ -221,6 +221,11 @@ def main() -> None:
 
             if not running:
                 break
+            if isinstance(active_screen, MainScreen) and active_screen.wants_menu:
+                beginner = active_screen.beginner
+                active_screen.close()
+                active_screen = title_screen
+                pygame.display.set_caption("Hand Tracking Alkkagi")
             if isinstance(active_screen, LobbyScreen):
                 network_match = active_screen.update()
                 if network_match is not None:
