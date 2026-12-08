@@ -16,7 +16,7 @@ from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
 from network import NetworkMatch
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
-from webcam import Webcam
+from webcam import DEFAULT_CAMERA_RESOLUTION, Webcam
 
 
 SCREEN_SIZE = (1920, 1080)
@@ -522,6 +522,7 @@ class MainScreen:
     def __init__(
         self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None,
         beginner: bool = False, network: NetworkMatch | None = None,
+        *, camera_size: tuple[int, int] = DEFAULT_CAMERA_RESOLUTION,
     ) -> None:
         self.mode = mode
         self.network = network
@@ -565,7 +566,7 @@ class MainScreen:
 
         self.shadow = make_board_shadow()
 
-        self.webcam = Webcam()
+        self.webcam = Webcam(size=camera_size)
         self.tracker = HandTracker(self.webcam, assets_dir / "models" / "hand_landmarker.task")
         self.status_font = pygame.font.Font(None, 28)
         # (start time, power, fingertip path, hit, arrow color): player flicks and computer shots alike.
@@ -1220,12 +1221,13 @@ class MainScreen:
                 return f"{hand.thumb_distance(t):.2f}/{depth:.2f}" if depth is not None else f"{hand.thumb_distance(t):.2f}"
             distances = "  ".join(f"{n} {dist(t)}" for n, t in FLICK_FINGERS.items())
             state = "CHARGED" if self.tracker.is_charged() else "ready"
-            lines.append((f"Playing: {hand.handedness} hand  ({state})  {self.tracker.fps:.0f} fps", hand_color))
+            lines.append((f"Playing: {hand.handedness} hand  ({state})", hand_color))
             lines.append((f"  thumb dist 2D/3D  {distances}", WEBCAM_TEXT_COLOR))
             if near_frame_edge(hand):
                 lines.append(("  Hand at camera edge - move back", CHARGED_COLOR))
         if not lines:
             lines.append(("Waiting for a hand...", WEBCAM_TEXT_COLOR))
+        lines.insert(0, (f"Camera: {self.webcam.fps} FPS    Hand tracking: {self.tracker.fps} FPS", WEBCAM_TEXT_COLOR))
         ignored = len(self.tracker.ignored_hands())
         if ignored:
             lines.append((f"  ignoring {ignored} other hand(s)", IGNORED_HAND_COLOR))
@@ -1250,7 +1252,6 @@ class MainScreen:
             lines.append((f"  {self.slap_note[1]}", hand_color))
         elif (swing := self.tracker.slap_progress(now)) is not None:
             lines.append((f"  slap swing {swing:.1f} / {SLAP_DISTANCE} hand sizes", IGNORED_HAND_COLOR))
-        lines.append(("", WEBCAM_TEXT_COLOR))
         lines.append(("R: reset   slap: turn board   ESC: menu", IGNORED_HAND_COLOR))
 
         panel = pygame.Rect(0, top, WEBCAM_PANEL_WIDTH, STATUS_PANEL_HEIGHT)

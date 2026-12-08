@@ -6,6 +6,7 @@ import pygame
 from lobby_screen import LobbyScreen
 from main_screen import KOREAN_FONTS, NETWORK_MODE, MainScreen, SCREEN_SIZE
 from title_screen import TitleScreen
+from webcam import CAMERA_RESOLUTIONS, DEFAULT_CAMERA_RESOLUTION, Webcam
 
 
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
@@ -80,6 +81,69 @@ class ExitDialog:
             screen.blit(answer, answer.get_rect(center=button.center))
 
 
+class CameraResolutionMenu:
+    def __init__(self, close_button: pygame.Rect) -> None:
+        self.size = DEFAULT_CAMERA_RESOLUTION
+        self.open = False
+        self.button = pygame.Rect(0, close_button.top, 214, close_button.height)
+        self.button.right = close_button.left - 10
+        self.panel = pygame.Rect(0, self.button.bottom + 8, 264, 52 + 38 * len(CAMERA_RESOLUTIONS))
+        self.panel.right = self.button.right
+        self.rows = [
+            pygame.Rect(self.panel.left + 8, self.panel.top + 44 + 38 * index, self.panel.width - 16, 36)
+            for index in range(len(CAMERA_RESOLUTIONS))
+        ]
+        self.font = pygame.font.SysFont(KOREAN_FONTS, 23, bold=True)
+        self.detail_font = pygame.font.SysFont(KOREAN_FONTS, 20)
+
+    def handle_event(self, event: pygame.event.Event, webcam: Webcam) -> bool:
+        if self.open and event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+            self.open = False
+            return True
+        if event.type != pygame.MOUSEBUTTONUP or event.button != 1:
+            return False
+        if self.button.collidepoint(event.pos):
+            self.open = not self.open
+            return True
+        if self.open:
+            for size, row in zip(CAMERA_RESOLUTIONS, self.rows):
+                if row.collidepoint(event.pos):
+                    self.size = size
+                    webcam.set_resolution(size)
+                    break
+            self.open = False
+            return True
+        return False
+
+    def draw(self, screen: pygame.Surface, webcam: Webcam) -> None:
+        mouse = pygame.mouse.get_pos()
+        border = (228, 184, 123)
+        ink = (255, 237, 207)
+        fill = (119, 71, 41) if self.open or self.button.collidepoint(mouse) else (60, 35, 24)
+        pygame.draw.rect(screen, fill, self.button, border_radius=12)
+        pygame.draw.rect(screen, border, self.button, width=2, border_radius=12)
+        width, height = self.size
+        label = self.font.render(f"카메라  {width}×{height}", True, ink)
+        screen.blit(label, label.get_rect(center=self.button.center))
+        if self.open:
+            pygame.draw.rect(screen, (45, 26, 19), self.panel, border_radius=12)
+            pygame.draw.rect(screen, border, self.panel, width=2, border_radius=12)
+            frame = webcam.latest_frame()
+            status = "카메라 연결 중…"
+            if frame is not None:
+                status = f"실제 입력  {frame.shape[1]}×{frame.shape[0]}"
+            elif webcam.failed:
+                status = "카메라 연결 실패"
+            detail = self.detail_font.render(status, True, ink)
+            screen.blit(detail, (self.panel.left + 14, self.panel.top + 12))
+            for size, row in zip(CAMERA_RESOLUTIONS, self.rows):
+                if size == self.size or row.collidepoint(mouse):
+                    pygame.draw.rect(screen, (119, 71, 41), row, border_radius=7)
+                suffix = "  선택됨" if size == self.size else ""
+                text = self.detail_font.render(f"{size[0]}×{size[1]}{suffix}", True, ink)
+                screen.blit(text, text.get_rect(midleft=(row.left + 9, row.centery)))
+
+
 def enable_dpi_awareness() -> None:
     """Stops Windows display scaling from enlarging the window past the screen edges."""
     if sys.platform != "win32":
@@ -102,6 +166,7 @@ def main() -> None:
         pygame.display.set_caption("Hand Tracking Alkkagi")
         title_screen = TitleScreen(ASSETS_DIR)
         exit_dialog = ExitDialog()
+        camera_menu = CameraResolutionMenu(exit_dialog.close_button)
         active_screen = title_screen
         clock = pygame.time.Clock()
 
@@ -109,6 +174,7 @@ def main() -> None:
         while running:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
+                    camera_menu.open = False
                     exit_dialog.request(screen)
                     continue
                 if exit_dialog.background is not None:
@@ -121,7 +187,10 @@ def main() -> None:
                     and event.button == 1
                     and exit_dialog.close_button.collidepoint(event.pos)
                 ):
+                    camera_menu.open = False
                     exit_dialog.request(screen)
+                    continue
+                if isinstance(active_screen, MainScreen) and camera_menu.handle_event(event, active_screen.webcam):
                     continue
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                     if active_screen is not title_screen:
@@ -141,7 +210,8 @@ def main() -> None:
                         pygame.display.set_caption(f"Hand Tracking Alkkagi - {choice.mode}")
                     elif choice is not None:
                         active_screen = MainScreen(
-                            ASSETS_DIR, choice.stone_count, choice.mode, choice.difficulty, beginner
+                            ASSETS_DIR, choice.stone_count, choice.mode, choice.difficulty, beginner,
+                            camera_size=camera_menu.size,
                         )
                         caption = f"{choice.mode} ({choice.difficulty})" if choice.difficulty else choice.mode
                         pygame.display.set_caption(f"Hand Tracking Alkkagi - {caption}")
@@ -154,10 +224,13 @@ def main() -> None:
                 network_match = active_screen.update()
                 if network_match is not None:
                     active_screen = MainScreen(
-                        ASSETS_DIR, network_match.stone_count, NETWORK_MODE, None, beginner, network_match
+                        ASSETS_DIR, network_match.stone_count, NETWORK_MODE, None, beginner, network_match,
+                        camera_size=camera_menu.size,
                     )
             if exit_dialog.background is None:
                 active_screen.draw(screen)
+                if isinstance(active_screen, MainScreen):
+                    camera_menu.draw(screen, active_screen.webcam)
             exit_dialog.draw(screen)
             pygame.display.flip()
             clock.tick(60)

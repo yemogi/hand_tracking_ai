@@ -22,7 +22,7 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks.python import BaseOptions, vision
 
-from webcam import Webcam
+from webcam import FrameRate, Webcam
 
 
 # MediaPipe hand landmark indices.
@@ -653,7 +653,7 @@ class HandTracker:
         # too far between frames for the active-hand lock (MAX_JUMP) to keep following it.
         self._slap_detector = SlapDetector()
         self._lock = threading.Lock()
-        self.fps = 0.0  # hand-tracking frames processed per second (smoothed)
+        self._frame_rate = FrameRate()
         self.recent_speeds: list[float] = []  # measured speeds of the last few flicks, for tuning power
         self._running = True
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -661,16 +661,18 @@ class HandTracker:
 
     def _run(self) -> None:
         last_timestamp = 0.0
+        last_shape = None
         try:
             while self._running:
                 frame, timestamp = self._webcam.latest()
                 if frame is None or timestamp <= last_timestamp:
                     time.sleep(0.003)
                     continue
-                if last_timestamp:
-                    rate = 1.0 / max(timestamp - last_timestamp, 1e-3)
-                    self.fps = rate if not self.fps else self.fps * 0.9 + rate * 0.1
                 last_timestamp = timestamp
+                if last_shape is not None and frame.shape != last_shape:
+                    self._active = ActiveHand()
+                    self._slap_detector = SlapDetector()
+                last_shape = frame.shape
                 hands = self._detect(frame, timestamp)
                 with self._lock:
                     if self._release_requested:
@@ -695,8 +697,13 @@ class HandTracker:
                         self.recent_speeds = (self.recent_speeds + [flick.speed])[-6:]
                     if slap is not None:
                         self._slaps.append(slap)
+                self._frame_rate.record(time.perf_counter())
         finally:
             self._landmarker.close()
+
+    @property
+    def fps(self) -> int:
+        return self._frame_rate.fps
 
     def _slap_hand(self, hands: list[Hand]) -> Hand | None:
         """The right hand to watch for a slap: the one closest to where it was last seen."""
