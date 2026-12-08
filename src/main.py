@@ -85,16 +85,22 @@ class CameraResolutionMenu:
     def __init__(self, close_button: pygame.Rect) -> None:
         self.size = DEFAULT_CAMERA_RESOLUTION
         self.open = False
-        self.button = pygame.Rect(0, close_button.top, 214, close_button.height)
-        self.button.right = close_button.left - 10
-        self.panel = pygame.Rect(0, self.button.bottom + 8, 264, 52 + 38 * len(CAMERA_RESOLUTIONS))
-        self.panel.right = self.button.right
-        self.rows = [
-            pygame.Rect(self.panel.left + 8, self.panel.top + 44 + 38 * index, self.panel.width - 16, 36)
-            for index in range(len(CAMERA_RESOLUTIONS))
-        ]
         self.font = pygame.font.SysFont(KOREAN_FONTS, 23, bold=True)
         self.detail_font = pygame.font.SysFont(KOREAN_FONTS, 20)
+        label_width = max(self.font.size(self._label(size))[0] for size in CAMERA_RESOLUTIONS)
+        self.button = pygame.Rect(0, close_button.top, max(240, label_width + 48), close_button.height)
+        self.button.right = close_button.left - 10
+        self.panel = pygame.Rect(0, self.button.bottom + 8, max(264, self.button.width),
+                                 24 + 38 * len(CAMERA_RESOLUTIONS) - 2)
+        self.panel.right = self.button.right
+        self.rows = [
+            pygame.Rect(self.panel.left + 12, self.panel.top + 12 + 38 * index, self.panel.width - 24, 36)
+            for index in range(len(CAMERA_RESOLUTIONS))
+        ]
+
+    @staticmethod
+    def _label(size: tuple[int, int]) -> str:
+        return f"카메라  {size[0]}×{size[1]}"
 
     def handle_event(self, event: pygame.event.Event, webcam: Webcam) -> bool:
         if self.open and event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
@@ -115,27 +121,18 @@ class CameraResolutionMenu:
             return True
         return False
 
-    def draw(self, screen: pygame.Surface, webcam: Webcam) -> None:
+    def draw(self, screen: pygame.Surface) -> None:
         mouse = pygame.mouse.get_pos()
         border = (228, 184, 123)
         ink = (255, 237, 207)
         fill = (119, 71, 41) if self.open or self.button.collidepoint(mouse) else (60, 35, 24)
         pygame.draw.rect(screen, fill, self.button, border_radius=12)
         pygame.draw.rect(screen, border, self.button, width=2, border_radius=12)
-        width, height = self.size
-        label = self.font.render(f"카메라  {width}×{height}", True, ink)
+        label = self.font.render(self._label(self.size), True, ink)
         screen.blit(label, label.get_rect(center=self.button.center))
         if self.open:
             pygame.draw.rect(screen, (45, 26, 19), self.panel, border_radius=12)
             pygame.draw.rect(screen, border, self.panel, width=2, border_radius=12)
-            frame = webcam.latest_frame()
-            status = "카메라 연결 중…"
-            if frame is not None:
-                status = f"실제 입력  {frame.shape[1]}×{frame.shape[0]}"
-            elif webcam.failed:
-                status = "카메라 연결 실패"
-            detail = self.detail_font.render(status, True, ink)
-            screen.blit(detail, (self.panel.left + 14, self.panel.top + 12))
             for size, row in zip(CAMERA_RESOLUTIONS, self.rows):
                 if size == self.size or row.collidepoint(mouse):
                     pygame.draw.rect(screen, (119, 71, 41), row, border_radius=7)
@@ -230,7 +227,7 @@ def main() -> None:
             if exit_dialog.background is None:
                 active_screen.draw(screen)
                 if isinstance(active_screen, MainScreen):
-                    camera_menu.draw(screen, active_screen.webcam)
+                    camera_menu.draw(screen)
             exit_dialog.draw(screen)
             pygame.display.flip()
             clock.tick(60)
