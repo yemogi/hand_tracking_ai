@@ -689,8 +689,12 @@ class MainScreen:
             screen.blit(label, label.get_rect(center=center))
 
     def handle_event(self, event: pygame.event.Event) -> None:
-        """The match is played by hand only: its buttons are pressed with the pointer (see
-        _update_pointer), so it takes no keys or clicks."""
+        if self.tutorial and event.type == pygame.KEYDOWN and event.key == pygame.K_r:
+            self._restart()
+            self.flick_effects.clear()
+            self.last_hit = None
+            self.tracker.pop_flicks()
+            self.tracker.pop_slaps()
 
     def _restart(self) -> None:
         if self.network is None:
