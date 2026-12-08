@@ -191,6 +191,13 @@ def main() -> None:
                     camera_menu.open = False
                     exit_dialog.request(screen)
                     continue
+                if (
+                    isinstance(active_screen, MainScreen)
+                    and active_screen.tutorial
+                    and event.type == pygame.KEYDOWN
+                    and event.key == pygame.K_ESCAPE
+                ):
+                    camera_menu.open = False
                 if isinstance(active_screen, MainScreen) and camera_menu.handle_event(event, active_screen.webcam):
                     continue
                 if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
@@ -221,6 +228,11 @@ def main() -> None:
 
             if not running:
                 break
+            if isinstance(active_screen, MainScreen) and active_screen.wants_menu:
+                beginner = active_screen.beginner
+                active_screen.close()
+                active_screen = title_screen
+                pygame.display.set_caption("Hand Tracking Alkkagi")
             if isinstance(active_screen, LobbyScreen):
                 network_match = active_screen.update()
                 if network_match is not None:
