@@ -14,6 +14,7 @@ from hand_tracking import (
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
 from network import NetworkMatch
+from replay import REPLAY_LABEL_SIZE, REPLAY_MIN_FALLEN, REPLAY_TURN_PAUSE, Replay, ShotRecording
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
 from webcam import DEFAULT_CAMERA_RESOLUTION, Webcam
@@ -563,6 +564,7 @@ class MainScreen:
         self.hint_font = pygame.font.SysFont(KOREAN_FONTS, 17, bold=True)
         self.note_font = pygame.font.SysFont(KOREAN_FONTS, 52, bold=True)
         self.count_font = pygame.font.Font(None, 80)
+        self.replay_font = pygame.font.Font(None, REPLAY_LABEL_SIZE)
 
         self.shadow = make_board_shadow()
 
@@ -611,6 +613,8 @@ class MainScreen:
         self.power_impacts: list[PowerImpact] = []
         self.speed_trails: list[SpeedTrail] = []
         self.power_shot = False  # a power shot is under way and its first collision gets the burst
+        self.recording: ShotRecording | None = None  # the shot under way, frame by frame
+        self.replay: Replay | None = None  # the slow-motion replay being shown
         center_column = len(GRID_COLUMNS[1]) // 2
         center_row = len(GRID_ROWS[1]) // 2
         for offset, stones_in_row in zip((3, 5, 6), STONE_FORMATIONS[self.stone_count]):
@@ -659,6 +663,8 @@ class MainScreen:
         return FINGERS[finger][1][-1] * HAND_SIZE
 
     def _apply_flicks(self, flicks: list[Flick], now: float) -> None:
+        if self.replay is not None:
+            return  # the stones on screen are the replay's, not the real ones
         if self.turn_based and self.phase != "player":
             return  # not the player's turn: the hand is still drawn but can't hit anything
         for flick in flicks:
@@ -669,6 +675,8 @@ class MainScreen:
             self.last_hit = (flick, hit)
             self.flick_effects.append((flick.timestamp, flick.power, path, hit, self._hand_colors()[0]))
             self._check_power_impact(hit, flick.power)
+            if hit is not None:
+                self._start_recording(now)
             if hit is not None and flick.power >= SPEED_TRAIL_MIN_POWER:
                 self._start_speed_trail(hit, now)
             if self.network is not None and hit is not None:
@@ -809,7 +817,9 @@ class MainScreen:
     def _request_rotation(self, now: float) -> None:
         if self.rotation_start is not None:
             return
-        if self.phase != "player":
+        if self.replay is not None:
+            self.slap_note = (now, "slap ignored - replay showing")
+        elif self.phase != "player":
             self.slap_note = (now, "slap ignored - not your turn")
         elif not self.stones.settled:
             self.slap_note = (now, "slap ignored - stones still moving")
@@ -926,6 +936,7 @@ class MainScreen:
         hit = Hit(stone, contact, velocity)
         self.flick_effects.append((now, power, [], hit, SIDE_HAND_COLORS[self.turn][0]))
         self._check_power_impact(hit, power)
+        self._start_recording(now)
         if power >= SPEED_TRAIL_MIN_POWER:
             self._start_speed_trail(hit, now)
 
@@ -949,6 +960,27 @@ class MainScreen:
         note.blit(hint, hint.get_rect(center=(box.width // 2, box.height - 32)))
         screen.blit(note, box)
 
+    # --- slow-motion replay ---------------------------------------------------------------------
+
+    def _start_recording(self, now: float) -> None:
+        """Starts recording the stones for a replay, unless a shot is already being recorded."""
+        if self.recording is None:
+            self.recording = ShotRecording(now, self.stones.stones)
+
+    def _update_replay(self, now: float) -> None:
+        """Records the shot under way; once its stones settle, replays it in slow motion if it
+        knocked REPLAY_MIN_FALLEN or more stones off. Ends the replay when it is over."""
+        if self.recording is not None:
+            self.recording.capture(now, self.stones.stones)
+            if self.stones.settled:
+                recording, self.recording = self.recording, None
+                if recording.fallen >= REPLAY_MIN_FALLEN:
+                    self.replay = Replay(recording, now, self.replay_font)
+        if self.replay is not None and self.replay.finished(now):
+            self.replay = None
+            # The next turn starts REPLAY_TURN_PAUSE after the replay instead of the usual TURN_PAUSE.
+            self.phase_start = now - TURN_PAUSE + REPLAY_TURN_PAUSE
+
     # --- turns ----------------------------------------------------------------------------------
 
     def _set_phase(self, phase: str) -> None:
@@ -956,6 +988,8 @@ class MainScreen:
         self.phase_start = time.perf_counter()
 
     def _update_turn(self, now: float) -> None:
+        if self.replay is not None:
+            return  # the next turn waits for the replay
         elapsed = now - self.phase_start
         if self.phase == "settle":
             if not self.stones.settled:
@@ -983,6 +1017,7 @@ class MainScreen:
             hit = self.stones.strike(shot.stone, shot.direction, shot.power)
             self.flick_effects.append((now, shot.power, [], hit, HAND_COLOR))
             self._check_power_impact(hit, shot.power)
+            self._start_recording(now)
             self._set_phase("settle")
 
     def _end_turn(self) -> None:
@@ -1025,16 +1060,19 @@ class MainScreen:
 
     # --- drawing --------------------------------------------------------------------------------
 
-    def _draw_stones(self, screen: pygame.Surface, origin: tuple[int, int]) -> None:
-        """Draws the stones with the board's top-left corner at `origin` on `screen`."""
+    def _draw_stones(self, screen: pygame.Surface, origin: tuple[int, int], stones: list | None = None) -> None:
+        """Draws the stones (the live ones unless `stones` is given) with the board's top-left
+        corner at `origin` on `screen`."""
+        if stones is None:
+            stones = self.stones.stones
         # The table light comes from the upper right.
         shadow_rect = self.stone_shadow.get_rect()
-        for stone in self.stones.stones:
+        for stone in stones:
             if stone.on_board:
                 x, y = origin + stone.position
                 shadow_rect.center = (x - 7, y + 9)
                 screen.blit(self.stone_shadow, shadow_rect)
-        for stone in self.stones.stones:
+        for stone in stones:
             center = origin + stone.position
             image = self.stone_images[stone.color]
             if stone.falling is not None:
@@ -1044,7 +1082,10 @@ class MainScreen:
                 image.set_alpha(round(255 * (1 - t)))
             screen.blit(image, image.get_rect(center=center))
 
-    def _draw_counters(self, screen: pygame.Surface) -> None:
+    def _draw_counters(self, screen: pygame.Surface, stones: list | None = None) -> None:
+        """The stones each side has left: the live ones unless `stones` is given (a replay's)."""
+        if stones is None:
+            stones = self.stones.stones
         for side, x in zip(STONE_CROPS, (247, 1673)):
             panel = self.counter_panel.get_rect(midtop=(x, 619))
             screen.blit(self.counter_panel, panel)
@@ -1055,7 +1096,7 @@ class MainScreen:
             label = self.labels[side]
             screen.blit(label, label.get_rect(center=(x, panel.top + 34)))
             stone = self.stone_images[side]
-            remaining = sum(1 for s in self.stones.stones if s.color == side and s.on_board)
+            remaining = sum(1 for s in stones if s.color == side and s.on_board)
             count = self.count_font.render(str(remaining), True, (255, 242, 217))
             row_width = stone.get_width() + 8 + count.get_width()
             stone_rect = stone.get_rect(midleft=(x - row_width // 2, panel.top + 108))
@@ -1277,9 +1318,11 @@ class MainScreen:
         self._update_power_impacts(now)
         if self.network is not None:
             self._poll_network(now)
+        self._update_replay(now)
         if self.turn_based:
             self._update_turn(now)
 
+        replay_stones = self.replay.stones_at(now) if self.replay is not None else None
         screen.blit(self.background, (0, 0))
         if self.rotation_start is not None:
             self._draw_rotating_board(screen, now)
@@ -1287,10 +1330,13 @@ class MainScreen:
             shadow_center = (self.board_rect.centerx, self.board_rect.centery + BOARD_SHADOW_OFFSET)
             screen.blit(self.shadow, self.shadow.get_rect(center=shadow_center))
             screen.blit(self.board, self.board_rect)
-            self._draw_speed_trails(screen, now, self.board_rect.topleft)
-            self._draw_stones(screen, self.board_rect.topleft)
+            if replay_stones is not None:
+                self._draw_stones(screen, self.board_rect.topleft, replay_stones)
+            else:
+                self._draw_speed_trails(screen, now, self.board_rect.topleft)
+                self._draw_stones(screen, self.board_rect.topleft)
         self._draw_cpu_aim(screen, now)
-        self._draw_counters(screen)
+        self._draw_counters(screen, replay_stones)
         self._draw_turn(screen, now)
         self._draw_beginner(screen)
         hand, points = self._draw_hand(screen, now)
@@ -1306,6 +1352,8 @@ class MainScreen:
         if self.result is not None:
             self.result.draw(screen, now)
         self._draw_power_impacts(screen, now)
+        if self.replay is not None:
+            self.replay.draw_label(screen, now)
 
     def close(self) -> None:
         if self.result is not None:
