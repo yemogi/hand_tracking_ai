@@ -15,6 +15,7 @@ from hand_tracking import (
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
 from network import NetworkMatch
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
+from stone_audio import play_stone_sound
 from stones import FALL_TIME, FOLLOW_THROUGH_M, Hit, Stone, StoneBoard
 from webcam import DEFAULT_CAMERA_RESOLUTION, Webcam
 
@@ -91,6 +92,7 @@ CHARGED_COLOR = (255, 80, 80)
 IGNORED_HAND_COLOR = (150, 150, 150)  # hands other than the active one, webcam panel only
 FLICK_EFFECT_TIME = 1.0  # seconds a flick arrow stays on screen
 POWER_IMPACT_MIN_POWER = 0.8  # flicks at least this strong (0-1) that knock an opponent off get the burst
+POWER_SOUND_MIN_POWER = 0.8
 # Speed trail: a flick at SPEED_TRAIL_MIN_POWER or more flashes where the fingertip struck and leaves a
 # trail behind the struck stone for SPEED_TRAIL_TIME.
 SPEED_TRAIL_TIME = 0.75
@@ -668,6 +670,8 @@ class MainScreen:
             hit = self.stones.flick(path, self._tip_radius(flick.finger), flick.power, flick.finger, colors)
             self.last_hit = (flick, hit)
             self.flick_effects.append((flick.timestamp, flick.power, path, hit, self._hand_colors()[0]))
+            if hit is not None:
+                self._play_launch(hit, flick.power)
             self._check_power_impact(hit, flick.power)
             if hit is not None and flick.power >= SPEED_TRAIL_MIN_POWER:
                 self._start_speed_trail(hit, now)
@@ -925,6 +929,7 @@ class MainScreen:
         stone.body.velocity = type(stone.body.velocity)(*velocity)
         hit = Hit(stone, contact, velocity)
         self.flick_effects.append((now, power, [], hit, SIDE_HAND_COLORS[self.turn][0]))
+        self._play_launch(hit, power)
         self._check_power_impact(hit, power)
         if power >= SPEED_TRAIL_MIN_POWER:
             self._start_speed_trail(hit, now)
@@ -982,6 +987,7 @@ class MainScreen:
             shot, self.cpu_shot = self.cpu_shot, None
             hit = self.stones.strike(shot.stone, shot.direction, shot.power)
             self.flick_effects.append((now, shot.power, [], hit, HAND_COLOR))
+            self._play_launch(hit, shot.power)
             self._check_power_impact(hit, shot.power)
             self._set_phase("settle")
 
@@ -1108,8 +1114,18 @@ class MainScreen:
         fell = np.isnan(final[:, 0])
         self.power_shot = any(off and stone.color != hit.stone.color for stone, off in zip(stones, fell))
 
-    def _update_power_impacts(self, now: float) -> None:
+    def _play_launch(self, hit: Hit, power: float) -> None:
+        power_shot = power >= POWER_SOUND_MIN_POWER
+        self.stones.mark_shot(hit.stone, power_shot)
+        speed_m = float(np.linalg.norm(hit.velocity)) / self.stones.px_per_m
+        play_stone_sound("flick", speed_m, power_shot=power_shot)
+
+    def _update_stone_effects(self, now: float) -> None:
         collisions = self.stones.pop_collisions()
+        for collision in collisions:
+            play_stone_sound("collision", collision.speed_m, power_shot=collision.from_power_shot)
+        for speed in self.stones.pop_fall_speeds():
+            play_stone_sound("fall", speed)
         if self.power_shot and collisions:
             self.power_shot = False
             first = collisions[0]
@@ -1274,7 +1290,7 @@ class MainScreen:
         if self.rotation_start is None:  # flicks while the board turns hit nothing
             self._apply_flicks(flicks, now)
         self.stones.update(dt)
-        self._update_power_impacts(now)
+        self._update_stone_effects(now)
         if self.network is not None:
             self._poll_network(now)
         if self.turn_based:
