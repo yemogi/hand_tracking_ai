@@ -9,7 +9,7 @@ import pygame
 from hand_render import FINGERS, PoseCleaner, fixed_size_pose, render_cartoon_hand
 from impact_effect import PowerImpact
 from hand_tracking import (
-    FLICK_FINGERS, HAND_CONNECTIONS, INDEX_CHAIN, INDEX_TIP, SLAP_DISTANCE, THUMB_TIP, WRIST, Flick, Hand,
+    FLICK_FINGERS, HAND_CONNECTIONS, INDEX_CHAIN, INDEX_TIP, THUMB_TIP, WRIST, Flick, Hand,
     HandTracker, is_pointing,
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
@@ -67,7 +67,7 @@ WEBCAM_RADIUS = 14
 WEBCAM_BORDER_COLOR = (205, 168, 121)
 WEBCAM_EMPTY_COLOR = (28, 19, 14)
 WEBCAM_TEXT_COLOR = (205, 168, 121)
-STATUS_PANEL_HEIGHT = 262
+STATUS_PANEL_HEIGHT = 170
 KOREAN_FONTS = "malgungothic,notosanscjkkr,applegothic"
 
 HAND_COLOR = (110, 200, 255)  # skeleton, flick arrow and status text
@@ -585,7 +585,7 @@ class MainScreen:
 
         self.webcam = Webcam(size=camera_size)
         self.tracker = HandTracker(self.webcam, assets_dir / "models" / "hand_landmarker.task")
-        self.status_font = pygame.font.Font(None, 28)
+        self.status_font = pygame.font.SysFont(KOREAN_FONTS, 25, bold=True)
         # (start time, power, fingertip path, hit, arrow color): player flicks and computer shots alike.
         self.flick_effects: list[tuple[float, float, list[np.ndarray], Hit | None, tuple[int, int, int]]] = []
         self.pose_cleaner = PoseCleaner()
@@ -627,7 +627,6 @@ class MainScreen:
         # Each side's own turn, restored on its turn. White sits across the board, so it starts
         # turned half way round with its own stones nearest.
         self.side_views = {PLAYER_SIDE: 0, CPU_SIDE: 2}
-        self.slap_note: tuple[float, str] | None = None  # (time, message) about the last slap
         self.stones.clear()
         self.power_impacts: list[PowerImpact] = []
         self.speed_trails: list[SpeedTrail] = []
@@ -910,14 +909,7 @@ class MainScreen:
             return
         if self.tutorial and self.tutorial_stage != "rotate":
             return
-        if self.replay is not None:
-            self.slap_note = (now, "slap ignored - replay showing")
-        elif self.phase != "player":
-            self.slap_note = (now, "slap ignored - not your turn")
-        elif not self.stones.settled:
-            self.slap_note = (now, "slap ignored - stones still moving")
-        else:
-            self.slap_note = (now, "Slap! board turned left")
+        if self.replay is None and self.phase == "player" and self.stones.settled:
             self.rotation_start = now
             self.flick_effects = []  # their arrows point the old way
 
@@ -1381,55 +1373,27 @@ class MainScreen:
     def _draw_status(self, screen: pygame.Surface, top: int) -> None:
         """Hand-tracking status under the webcam panel."""
         hand_color = self._hand_colors()[0]
-        lines = []
+        lines = [(f"카메라: {self.webcam.fps} FPS", WEBCAM_TEXT_COLOR)]
         for hand in self.tracker.hands():
-            def dist(t: int) -> str:
-                depth = hand.thumb_distance_3d(t)
-                return f"{hand.thumb_distance(t):.2f}/{depth:.2f}" if depth is not None else f"{hand.thumb_distance(t):.2f}"
-            distances = "  ".join(f"{n} {dist(t)}" for n, t in FLICK_FINGERS.items())
-            state = "CHARGED" if self.tracker.is_charged() else "ready"
-            lines.append((f"Playing: {hand.handedness} hand  ({state})", hand_color))
-            lines.append((f"  thumb dist 2D/3D  {distances}", WEBCAM_TEXT_COLOR))
+            side = "오른손" if hand.handedness == "Right" else "왼손"
+            state = "튕기기 준비" if self.tracker.is_charged() else "대기 중"
+            lines.append((f"{side} 플레이 중 ({state})", hand_color))
             if near_frame_edge(hand):
-                lines.append(("  Hand at camera edge - move back", CHARGED_COLOR))
-        if not lines:
-            lines.append(("Waiting for a hand...", WEBCAM_TEXT_COLOR))
-        lines.insert(0, (f"Camera: {self.webcam.fps} FPS    Hand tracking: {self.tracker.fps} FPS", WEBCAM_TEXT_COLOR))
-        ignored = len(self.tracker.ignored_hands())
-        if ignored:
-            lines.append((f"  ignoring {ignored} other hand(s)", IGNORED_HAND_COLOR))
+                lines.append(("손을 화면 안쪽으로 옮겨 주세요", CHARGED_COLOR))
+        if len(lines) == 1:
+            lines.append(("손을 카메라에 보여 주세요...", WEBCAM_TEXT_COLOR))
         if self.last_hit is not None:
-            flick, hit = self.last_hit
-            lines.append(("", WEBCAM_TEXT_COLOR))
-            lines.append((f"Flick! {flick.finger}  {flick.speed:.2f} m/s  open {flick.opening:.2f}  power {flick.power:.0%}", hand_color))
-            if hit is None:
-                lines.append(("  missed - the fingertip touched no stone", WEBCAM_TEXT_COLOR))
-            else:
-                speed = float(np.linalg.norm(hit.velocity)) / self.stones.px_per_m
-                slide = self.stones.stop_distance_m(speed) * 100
-                lines.append((f"  hit: {speed:.2f} m/s, slides ~{slide:.0f} cm", WEBCAM_TEXT_COLOR))
-        if self.tracker.recent_speeds:
-            speeds = " ".join(f"{s:.2f}" for s in self.tracker.recent_speeds)
-            lines.append((f"  recent m/s: {speeds}", IGNORED_HAND_COLOR))
-        now = time.perf_counter()
-        rejection = self.tracker.last_rejection(now)
-        if rejection is not None:
-            lines.append((f"  not a flick: {rejection}", CHARGED_COLOR))
-        elif self.slap_note is not None and now - self.slap_note[0] < 2.0:
-            lines.append((f"  {self.slap_note[1]}", hand_color))
-        elif (swing := self.tracker.slap_progress(now)) is not None:
-            lines.append((f"  slap swing {swing:.1f} / {SLAP_DISTANCE} hand sizes", IGNORED_HAND_COLOR))
-        lines.append(("slap: turn board   ESC: menu", IGNORED_HAND_COLOR))
+            lines.append((f"마지막 샷 세기: {self.last_hit[0].power:.0%}", hand_color))
 
         panel = pygame.Rect(0, top, WEBCAM_PANEL_WIDTH, STATUS_PANEL_HEIGHT)
         panel.centerx = self.webcam_panel.center_x
         backdrop = pygame.Surface(panel.size, pygame.SRCALPHA)
         pygame.draw.rect(backdrop, (23, 11, 5, 175), backdrop.get_rect(), border_radius=14)
         screen.blit(backdrop, panel)
-        y = panel.top + 14
+        y = panel.top + 16
         for text, color in lines:
-            screen.blit(self.status_font.render(text, True, color), (panel.left + 16, y))
-            y += 26
+            screen.blit(self.status_font.render(text, True, color), (panel.left + 18, y))
+            y += 38
 
     def draw(self, screen: pygame.Surface) -> None:
         now = time.perf_counter()
