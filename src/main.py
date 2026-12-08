@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pygame
 
+from game_music import GameMusic
 from lobby_screen import LobbyScreen
-from main_screen import KOREAN_FONTS, NETWORK_MODE, MainScreen, SCREEN_SIZE
+from main_screen import CLOSE_BUTTON, KOREAN_FONTS, MUSIC_BUTTON, NETWORK_MODE, MainScreen, SCREEN_SIZE
 from title_screen import TitleScreen
 from webcam import CAMERA_RESOLUTIONS, DEFAULT_CAMERA_RESOLUTION, Webcam
 
@@ -19,7 +20,7 @@ else:
 class ExitDialog:
     def __init__(self) -> None:
         width, height = SCREEN_SIZE
-        self.close_button = pygame.Rect(width - 76, 15, 48, 48)
+        self.close_button = CLOSE_BUTTON.copy()
         self.panel = pygame.Rect(0, 0, 540, 220)
         self.panel.center = (width // 2, height // 2)
         self.yes_button = pygame.Rect(self.panel.centerx - 165, self.panel.bottom - 82, 154, 54)
@@ -86,14 +87,14 @@ class ExitDialog:
 
 
 class CameraResolutionMenu:
-    def __init__(self, close_button: pygame.Rect) -> None:
+    def __init__(self, next_button: pygame.Rect) -> None:
         self.size = DEFAULT_CAMERA_RESOLUTION
         self.open = False
         self.font = pygame.font.SysFont(KOREAN_FONTS, 23, bold=True)
         self.detail_font = pygame.font.SysFont(KOREAN_FONTS, 20)
         label_width = max(self.font.size(self._label(size))[0] for size in CAMERA_RESOLUTIONS)
-        self.button = pygame.Rect(0, close_button.top, max(240, label_width + 48), close_button.height)
-        self.button.right = close_button.left - 10
+        self.button = pygame.Rect(0, next_button.top, max(240, label_width + 48), next_button.height)
+        self.button.right = next_button.left - 10
         self.panel = pygame.Rect(0, self.button.bottom + 8, max(264, self.button.width),
                                  24 + 38 * len(CAMERA_RESOLUTIONS) - 2)
         self.panel.right = self.button.right
@@ -160,6 +161,7 @@ def enable_dpi_awareness() -> None:
 def main() -> None:
     enable_dpi_awareness()
     pygame.init()
+    music = GameMusic()
     active_screen: TitleScreen | LobbyScreen | MainScreen | None = None
     beginner = False  # beginner mode carries over from one match to the next
     try:
@@ -167,10 +169,11 @@ def main() -> None:
         pygame.display.set_caption("Hand Tracking Alkkagi")
         title_screen = TitleScreen(ASSETS_DIR)
         exit_dialog = ExitDialog()
-        camera_menu = CameraResolutionMenu(exit_dialog.close_button)
+        camera_menu = CameraResolutionMenu(MUSIC_BUTTON)
         active_screen = title_screen
         clock = pygame.time.Clock()
 
+        music.start()
         running = True
         while running:
             for event in pygame.event.get():
@@ -219,7 +222,7 @@ def main() -> None:
                     elif choice is not None:
                         active_screen = MainScreen(
                             ASSETS_DIR, choice.stone_count, choice.mode, choice.difficulty, beginner,
-                            camera_size=camera_menu.size,
+                            camera_size=camera_menu.size, music=music,
                         )
                         caption = f"{choice.mode} ({choice.difficulty})" if choice.difficulty else choice.mode
                         pygame.display.set_caption(f"Hand Tracking Alkkagi - {caption}")
@@ -238,7 +241,7 @@ def main() -> None:
                 if network_match is not None:
                     active_screen = MainScreen(
                         ASSETS_DIR, network_match.stone_count, NETWORK_MODE, None, beginner, network_match,
-                        camera_size=camera_menu.size,
+                        camera_size=camera_menu.size, music=music,
                     )
             if exit_dialog.background is None:
                 active_screen.draw(screen)
@@ -250,6 +253,7 @@ def main() -> None:
     finally:
         if isinstance(active_screen, (LobbyScreen, MainScreen)):
             active_screen.close()
+        music.stop()
         pygame.quit()
 
 

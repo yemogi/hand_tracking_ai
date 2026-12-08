@@ -13,6 +13,7 @@ from hand_tracking import (
     HandTracker, is_pointing,
 )
 from cpu import DEFAULT_DIFFICULTY, CpuPlanner, Shot, simulate
+from game_music import GameMusic
 from network import NetworkMatch
 from replay import REPLAY_LABEL_SIZE, REPLAY_TURN_PAUSE, Replay, ShotRecording
 from result_screen import DEFEAT, DRAW, VICTORY, ResultScreen
@@ -22,6 +23,8 @@ from webcam import DEFAULT_CAMERA_RESOLUTION, Webcam
 
 
 SCREEN_SIZE = (1920, 1080)
+CLOSE_BUTTON = pygame.Rect(SCREEN_SIZE[0] - 76, 15, 48, 48)
+MUSIC_BUTTON = pygame.Rect(CLOSE_BUTTON.left - 192, CLOSE_BUTTON.top, 182, CLOSE_BUTTON.height)
 BOARD_SIZE = 930
 BOARD_RENDER_SIZE = BOARD_SIZE * 2
 BOARD_CORNERS = ((626, 9), (1040, 10), (1050, 444), (614, 444))
@@ -535,9 +538,11 @@ class MainScreen:
     def __init__(
         self, assets_dir: Path, stone_count: int, mode: str = SINGLE_PLAYER_MODE, difficulty: str | None = None,
         beginner: bool = False, network: NetworkMatch | None = None,
-        *, camera_size: tuple[int, int] = DEFAULT_CAMERA_RESOLUTION,
+        *, camera_size: tuple[int, int] = DEFAULT_CAMERA_RESOLUTION, music: GameMusic | None = None,
     ) -> None:
         self.mode = mode
+        self._owns_music = music is None
+        self.music = music if music is not None else GameMusic()
         self.network = network
         self.my_side = network.side if network is not None else PLAYER_SIDE  # the color flicked at this PC
         self.pending_settle: tuple[float, list] | None = None  # (when it came, the shooter's final stones)
@@ -603,6 +608,8 @@ class MainScreen:
         } if self.tutorial else {}
         self.controls_panel = self.tutorial_panels["aim"] if self.tutorial else make_controls_panel(assets_dir)
         self.controls_rect = self.controls_panel.get_rect(midbottom=(panel_center_x, self.board_rect.bottom))
+        if self._owns_music:
+            self.music.start()
 
     def reset_stones(self) -> None:
         """Places the starting formation for the chosen number of stones (board pixels) and gives
@@ -688,6 +695,8 @@ class MainScreen:
             screen.blit(label, label.get_rect(center=center))
 
     def handle_event(self, event: pygame.event.Event) -> None:
+        if event.type == pygame.MOUSEBUTTONUP and event.button == 1 and MUSIC_BUTTON.collidepoint(event.pos):
+            self.music.toggle()
         if self.tutorial and event.type == pygame.KEYDOWN and event.key == pygame.K_r:
             self._restart()
             self.flick_effects.clear()
@@ -845,10 +854,12 @@ class MainScreen:
     def _buttons(self) -> dict[str, pygame.Rect]:
         """The buttons the pointer can press right now, by name."""
         if self.result is not None:
-            return self.result.buttons() if self.result.buttons_ready else {}
-        if self.network_note is not None:
-            return {"menu": self._note_menu_button()}
-        return {"beginner": BEGINNER_BUTTON}
+            buttons = self.result.buttons() if self.result.buttons_ready else {}
+        elif self.network_note is not None:
+            buttons = {"menu": self._note_menu_button()}
+        else:
+            buttons = {"beginner": BEGINNER_BUTTON}
+        return {"music": MUSIC_BUTTON, **buttons}
 
     def _press(self, name: str, now: float) -> None:
         if name == "beginner":
@@ -857,6 +868,18 @@ class MainScreen:
             self._restart()
         elif name == "menu":
             self.wants_menu = True
+        elif name == "music":
+            self.music.toggle()
+
+    def _draw_music_button(self, screen: pygame.Surface) -> None:
+        hovered = self.pointed == "music" or MUSIC_BUTTON.collidepoint(pygame.mouse.get_pos())
+        fill = (119, 71, 41) if hovered else (60, 35, 24)
+        border = (228, 184, 123)
+        pygame.draw.rect(screen, fill, MUSIC_BUTTON, border_radius=12)
+        pygame.draw.rect(screen, border, MUSIC_BUTTON, width=2, border_radius=12)
+        state = "ON" if self.music.enabled else "OFF"
+        label = self.badge_font.render(f"배경음 {state}", True, (255, 237, 207))
+        screen.blit(label, label.get_rect(center=MUSIC_BUTTON.center))
 
     def _draw_pointer(self, screen: pygame.Surface, now: float) -> None:
         """The pointer, with a ring filling up while it rests on a button."""
@@ -1451,9 +1474,12 @@ class MainScreen:
         self._draw_power_impacts(screen, now)
         if self.replay is not None:
             self.replay.draw_label(screen, now)
+        self._draw_music_button(screen)
         self._draw_pointer(screen, now)  # on top of everything, the result screen's buttons included
 
     def close(self) -> None:
+        if self._owns_music:
+            self.music.stop()
         if self.result is not None:
             self.result.close()
         if self.network is not None:
