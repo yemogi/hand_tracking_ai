@@ -1346,7 +1346,9 @@ class MainScreen:
         # Draw on a board-sized transparent layer so arrows fade out and stay inside the board.
         overlay = pygame.Surface(self.board_rect.size, pygame.SRCALPHA)
         for start, power, path, hit, color in self.flick_effects:
-            alpha = round(255 * (1 - (now - start) / FLICK_EFFECT_TIME))
+            # The tracker can queue a flick after this render frame sampled now.
+            age = max(0.0, now - start)
+            alpha = round(255 * (1 - age / FLICK_EFFECT_TIME))
             length = FLICK_ARROW_MIN + power * (FLICK_ARROW_MAX - FLICK_ARROW_MIN)
             if hit is None:
                 # Missed: show the path the fingertip swept.
